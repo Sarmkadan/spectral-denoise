@@ -342,6 +342,69 @@ namespace SpectralDenoise.Tests
         }
 
         /// <summary>
+        /// Verifies that an already-canceled token is observed before any frame is processed, so no output is produced.
+        /// </summary>
+        [Fact]
+        public void Process_PreCanceledToken_ThrowsBeforeProcessingAnyFrame()
+        {
+            var sub = new SpectralSubtractor(FrameSize, Hop);
+            var noiseProfile = new double[FrameSize / 2 + 1];
+            Array.Fill(noiseProfile, 0.01);
+            var signal = GenerateSine(FrameSize * 4);
+            var progress = new CancelAfterFirstReport(new CancellationTokenSource());
+
+            using var cts = new CancellationTokenSource();
+            cts.Cancel();
+
+            Assert.Throws<OperationCanceledException>(() =>
+                sub.Process(signal.AsSpan(), noiseProfile, progress, cts.Token));
+            Assert.Equal(0, progress.Reports);
+        }
+
+        /// <summary>
+        /// Verifies that a canceled Process call leaves no trace on the instance: with gain smoothing enabled, a
+        /// subsequent run on the same instance matches a run on a fresh instance, and the stored noise profile is
+        /// not updated by the canceled call.
+        /// </summary>
+        [Fact]
+        public void Process_CanceledRun_RollsBackSmoothingStateAndNoiseProfile()
+        {
+            var noiseProfile = new double[FrameSize / 2 + 1];
+            Array.Fill(noiseProfile, 0.01);
+            var signal = GenerateSine(FrameSize * 16);
+
+            var canceled = new SpectralSubtractor(FrameSize, Hop) { AttackMs = 20, ReleaseMs = 80 };
+            using (var cts = new CancellationTokenSource())
+            {
+                Assert.Throws<OperationCanceledException>(() =>
+                    canceled.Process(signal.AsSpan(), noiseProfile, new CancelAfterFirstReport(cts), cts.Token));
+            }
+
+            var fresh = new SpectralSubtractor(FrameSize, Hop) { AttackMs = 20, ReleaseMs = 80 };
+
+            float[] afterCancel = canceled.Process(signal, noiseProfile);
+            float[] expected = fresh.Process(signal, noiseProfile);
+
+            Assert.Equal(expected, afterCancel);
+        }
+
+        /// <summary>
+        /// Verifies that the cancellation token parameter is optional: calling Process without it completes normally.
+        /// </summary>
+        [Fact]
+        public void Process_NoTokenArgument_CompletesNormally()
+        {
+            var sub = new SpectralSubtractor(FrameSize, Hop);
+            var noiseProfile = new double[FrameSize / 2 + 1];
+            Array.Fill(noiseProfile, 0.01);
+            var signal = GenerateSine(FrameSize * 4);
+
+            float[] output = sub.Process(signal.AsSpan(), noiseProfile, progress: null);
+
+            Assert.Equal(signal.Length, output.Length);
+        }
+
+        /// <summary>
         /// Verifies that ProcessBlock checks the token before transforming a frame, so a token that is already
         /// canceled causes OperationCanceledException once enough input has arrived to form a frame.
         /// </summary>

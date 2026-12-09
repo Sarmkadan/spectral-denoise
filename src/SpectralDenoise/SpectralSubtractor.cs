@@ -77,7 +77,7 @@ public sealed class SpectralSubtractor : ISpectralProcessor, ISpectralSubtractor
     /// preventing musical‑noise zeros. Default = 0.02.
     /// Range: [0, 1] inclusive (the minimum gain applied to each bin).
     /// Validated on assignment: NaN, infinities and values outside [0, 1] throw
-    /// <see cref="ArgumentOutOfRangeException"/>, so <see cref="Process(ReadOnlySpan{float}, double[], IProgress{double}?)"/> never re-checks it.
+    /// <see cref="ArgumentOutOfRangeException"/>, so <see cref="Process(ReadOnlySpan{float}, double[], IProgress{double}?, CancellationToken)"/> never re-checks it.
     /// </summary>
     /// <exception cref="ArgumentOutOfRangeException">Thrown when the value is outside [0, 1] or not a number.</exception>
     [JsonPropertyOrder(4)]
@@ -405,33 +405,59 @@ public sealed class SpectralSubtractor : ISpectralProcessor, ISpectralSubtractor
     /// Denoise a whole mono signal via overlap‑add. Returns a new buffer the
     /// same length as the input.
     /// </summary>
+    /// <remarks>
+    /// Cancellation is checked once at the start of every frame. If the token is canceled,
+    /// <see cref="OperationCanceledException"/> is thrown and no partial result is returned:
+    /// the output is built in a private buffer and only handed back on success, so the caller's
+    /// <paramref name="signal"/> and <paramref name="noiseProfile"/> are never written to.
+    /// The instance's state is also rolled back on cancellation: the smoothing state
+    /// (previous gains) is restored to its value before the call, and the stored noise profile
+    /// is only updated when processing completes. A canceled call therefore has no effect on
+    /// subsequent <c>Process</c> calls.
+    /// </remarks>
     /// <param name="signal">Input signal</param>
     /// <param name="noiseProfile">Noise magnitude profile</param>
     /// <param name="progress">Optional progress reporter (fraction of frames processed)</param>
-    /// <exception cref="ArgumentException">Thrown when noise profile length doesn't match frame size.</exception>
-    public float[] Process(ReadOnlySpan<float> signal, double[] noiseProfile, IProgress<double>? progress = null)
-        => Process(signal, noiseProfile, progress, CancellationToken.None);
-
-    /// <summary>
-    /// Denoise a whole mono signal via overlap‑add, observing a cancellation token.
-    /// Cancellation is checked at the start of every frame; if requested, an
-    /// <see cref="OperationCanceledException"/> is thrown before that frame is processed.
-    /// </summary>
-    /// <param name="signal">Input signal</param>
-    /// <param name="noiseProfile">Noise magnitude profile</param>
-    /// <param name="progress">Optional progress reporter (fraction of frames processed)</param>
-    /// <param name="cancellationToken">Token used to cancel processing between frames</param>
+    /// <param name="cancellationToken">Token observed once per frame. Defaults to <see cref="CancellationToken.None"/>.</param>
+    /// <returns>A new buffer containing the denoised signal, the same length as <paramref name="signal"/>.</returns>
+    /// <exception cref="ArgumentNullException">Thrown when <paramref name="noiseProfile"/> is null.</exception>
     /// <exception cref="ArgumentException">Thrown when noise profile length doesn't match frame size.</exception>
     /// <exception cref="OperationCanceledException">Thrown when <paramref name="cancellationToken"/> is canceled.</exception>
-    public float[] Process(ReadOnlySpan<float> signal, double[] noiseProfile, IProgress<double>? progress, CancellationToken cancellationToken)
+    public float[] Process(
+        ReadOnlySpan<float> signal,
+        double[] noiseProfile,
+        IProgress<double>? progress = null,
+        CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(noiseProfile);
         int bins = _frameSize / 2 + 1;
         if (noiseProfile.Length != bins)
             throw new ArgumentException("Noise profile bin count does not match frame size.");
 
-        // Store noise profile for the IAudioProcessor.Process method
-        _noiseProfile = noiseProfile;
+        // Snapshot the smoothing state so a canceled run can be rolled back.
+        var gainSnapshot = (double[])_prevGain.Clone();
+        try
+        {
+            var output = ProcessCore(signal, noiseProfile, progress, cancellationToken);
+
+            // Store noise profile for the IAudioProcessor.Process method (only on success).
+            _noiseProfile = noiseProfile;
+            return output;
+        }
+        catch (OperationCanceledException)
+        {
+            Array.Copy(gainSnapshot, _prevGain, _prevGain.Length);
+            throw;
+        }
+    }
+
+    private float[] ProcessCore(
+        ReadOnlySpan<float> signal,
+        double[] noiseProfile,
+        IProgress<double>? progress,
+        CancellationToken cancellationToken)
+    {
+        int bins = _frameSize / 2 + 1;
 
         // Pad signal to ensure full overlap at boundaries for perfect reconstruction
         int pad = _frameSize - _hop;
