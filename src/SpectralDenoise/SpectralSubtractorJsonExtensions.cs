@@ -1,7 +1,5 @@
 using System;
 using System.Text.Json;
-using System.Text.Json.Serialization;
-using System.Text.Json.Serialization.Metadata;
 
 namespace SpectralDenoise;
 
@@ -10,20 +8,6 @@ namespace SpectralDenoise;
 /// </summary>
 public static class SpectralSubtractorJsonExtensions
 {
-    /// <summary>
-    /// Gets the shared JSON serializer options used for SpectralSubtractor serialization.
-    /// Uses camelCase property naming, culture-invariant number formatting, and ignores null values.
-    /// </summary>
-    private static JsonSerializerOptions GetSerializerOptions(bool indented = false)
-    {
-        return new JsonSerializerOptions(JsonSerializerDefaults.Web)
-        {
-            PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-            WriteIndented = indented,
-            DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
-            TypeInfoResolver = new DefaultJsonTypeInfoResolver()
-        };
-    }
 
     /// <summary>
     /// Serializes this SpectralSubtractor instance to a JSON string.
@@ -36,7 +20,7 @@ public static class SpectralSubtractorJsonExtensions
     {
         ArgumentNullException.ThrowIfNull(subtractor);
 
-        var options = GetSerializerOptions(indented);
+        var options = JsonSerializationOptions.GetDefault(indented);
         return JsonSerializer.Serialize(subtractor, options);
     }
 
@@ -52,9 +36,17 @@ public static class SpectralSubtractorJsonExtensions
     {
         ArgumentNullException.ThrowIfNull(json);
 
-        var subtractor = JsonSerializer.Deserialize<SpectralSubtractor>(json, GetSerializerOptions());
+        var subtractor = JsonSerializer.Deserialize<SpectralSubtractor>(json, JsonSerializationOptions.GetDefault());
 
-        return subtractor ?? throw new JsonException("Deserialization returned null.");
+        if (subtractor is null)
+        {
+            throw new JsonException("Deserialization returned null.");
+        }
+
+        // Validate the deserialized instance
+        subtractor.EnsureValid();
+
+        return subtractor;
     }
 
     /// <summary>
@@ -70,8 +62,15 @@ public static class SpectralSubtractorJsonExtensions
 
         try
         {
-            subtractor = JsonSerializer.Deserialize<SpectralSubtractor>(json, GetSerializerOptions());
-            return subtractor is not null;
+            subtractor = JsonSerializer.Deserialize<SpectralSubtractor>(json, JsonSerializationOptions.GetDefault());
+            if (subtractor is null)
+            {
+                return false;
+            }
+
+            // Validate the deserialized instance
+            subtractor.EnsureValid();
+            return true;
         }
         catch (JsonException)
         {

@@ -222,8 +222,13 @@ public class NoiseProfileTests
     [Fact]
     public void FromJson_WithValidJson_ReturnsDeserializedProfile()
     {
-        // Arrange
-        var original = new NoiseProfile(new double[] { 0.1, 0.2, 0.3 }, 44100, 1024, 256);
+        // Arrange - frameSize 1024 requires 513 magnitude bins (1024/2 + 1)
+        var magnitudes = new double[513];
+        for (int i = 0; i < magnitudes.Length; i++)
+        {
+            magnitudes[i] = 0.1 + i * 0.001;
+        }
+        var original = new NoiseProfile(magnitudes, 44100, 1024, 256);
         var json = original.ToJson();
 
         // Act
@@ -269,8 +274,13 @@ public class NoiseProfileTests
     [Fact]
     public void TryFromJson_WithValidJson_ReturnsTrueAndProfile()
     {
-        // Arrange
-        var original = new NoiseProfile(new double[] { 0.1, 0.2, 0.3 }, 44100, 1024, 256);
+        // Arrange - frameSize 1024 requires 513 magnitude bins (1024/2 + 1)
+        var magnitudes = new double[513];
+        for (int i = 0; i < magnitudes.Length; i++)
+        {
+            magnitudes[i] = 0.1 + i * 0.001;
+        }
+        var original = new NoiseProfile(magnitudes, 44100, 1024, 256);
         var json = original.ToJson();
 
         // Act
@@ -435,8 +445,13 @@ public class NoiseProfileTests
     [Fact]
     public void RoundTripSerialization_PreservesAllProperties()
     {
-        // Arrange
-        var original = new NoiseProfile(new double[] { 0.1, 0.2, 0.3, 0.4, 0.5 }, 48000, 2048, 1024);
+        // Arrange - frameSize 2048 requires 1025 magnitude bins (2048/2 + 1)
+        var magnitudes = new double[1025];
+        for (int i = 0; i < magnitudes.Length; i++)
+        {
+            magnitudes[i] = 0.1 + i * 0.001;
+        }
+        var original = new NoiseProfile(magnitudes, 48000, 2048, 1024);
 
         // Act
         var json = original.ToJson();
@@ -452,8 +467,13 @@ public class NoiseProfileTests
     [Fact]
     public void RoundTripSerialization_WithTryFromJson_PreservesAllProperties()
     {
-        // Arrange
-        var original = new NoiseProfile(new double[] { 0.1, 0.2, 0.3, 0.4, 0.5 }, 48000, 2048, 1024);
+        // Arrange - frameSize 2048 requires 1025 magnitude bins (2048/2 + 1)
+        var magnitudes = new double[1025];
+        for (int i = 0; i < magnitudes.Length; i++)
+        {
+            magnitudes[i] = 0.1 + i * 0.001;
+        }
+        var original = new NoiseProfile(magnitudes, 48000, 2048, 1024);
 
         // Act
         var json = original.ToJson();
@@ -489,8 +509,13 @@ public class NoiseProfileTests
     [Fact]
     public void Properties_AreCorrectlySerializedToCamelCase()
     {
-        // Arrange
-        var original = new NoiseProfile(new double[] { 0.1, 0.2 }, 44100, 1024, 256);
+        // Arrange - frameSize 1024 requires 513 magnitude bins (1024/2 + 1)
+        var magnitudes = new double[513];
+        for (int i = 0; i < magnitudes.Length; i++)
+        {
+            magnitudes[i] = 0.1 + i * 0.001;
+        }
+        var original = new NoiseProfile(magnitudes, 44100, 1024, 256);
         var json = original.ToJson();
 
         // Assert - verify camelCase property names in JSON

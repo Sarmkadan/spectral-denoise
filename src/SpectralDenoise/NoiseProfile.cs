@@ -1,7 +1,6 @@
 using System;
 using System.Text.Json;
 using System.Text.Json.Serialization;
-using System.Text.Json.Serialization.Metadata;
 
 namespace SpectralDenoise;
 
@@ -99,13 +98,7 @@ public sealed class NoiseProfile
     /// <exception cref="ArgumentNullException">Thrown when this instance is null.</exception>
     public string ToJson(bool indented = false)
     {
-        var options = new JsonSerializerOptions(JsonSerializerDefaults.Web)
-        {
-            PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-            WriteIndented = indented,
-            DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
-        };
-
+        var options = JsonSerializationOptions.GetDefault(indented);
         return JsonSerializer.Serialize(this, options);
     }
 
@@ -121,13 +114,17 @@ public sealed class NoiseProfile
     {
         ArgumentNullException.ThrowIfNull(json);
 
-        var profile = JsonSerializer.Deserialize<NoiseProfile>(json, new JsonSerializerOptions(JsonSerializerDefaults.Web)
-        {
-            PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-            TypeInfoResolver = new DefaultJsonTypeInfoResolver()
-        });
+        var profile = JsonSerializer.Deserialize<NoiseProfile>(json, JsonSerializationOptions.GetDefault());
 
-        return profile ?? throw new JsonException("Deserialization returned null.");
+        if (profile is null)
+        {
+            throw new JsonException("Deserialization returned null.");
+        }
+
+        // Validate the deserialized instance
+        profile.EnsureValid();
+
+        return profile;
     }
 
     /// <summary>
@@ -143,13 +140,15 @@ public sealed class NoiseProfile
 
         try
         {
-            profile = JsonSerializer.Deserialize<NoiseProfile>(json, new JsonSerializerOptions(JsonSerializerDefaults.Web)
+            profile = JsonSerializer.Deserialize<NoiseProfile>(json, JsonSerializationOptions.GetDefault());
+            if (profile is null)
             {
-                PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-                TypeInfoResolver = new DefaultJsonTypeInfoResolver()
-            });
+                return false;
+            }
 
-            return profile is not null;
+            // Validate the deserialized instance
+            profile.EnsureValid();
+            return true;
         }
         catch (JsonException)
         {
