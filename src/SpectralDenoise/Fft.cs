@@ -23,22 +23,12 @@ public static class Fft
     /// </summary>
     /// <param name="buffer">Input signal to transform. Must have a power-of-two length.</param>
     /// <exception cref="ArgumentNullException">Thrown when <paramref name="buffer"/> is <see langword="null"/>.</exception>
-    /// <exception cref="ArgumentException">Thrown when <paramref name="buffer"/>.Length is not a power of two or exceeds the maximum length.</exception>
+    /// <exception cref="InvalidFftSizeException">Thrown when <paramref name="buffer"/>.Length is not a positive power of two.</exception>
+    /// <exception cref="ArgumentException">Thrown when <paramref name="buffer"/>.Length exceeds the maximum length, or the buffer is inconsistent with the internal tables.</exception>
     public static void Forward(Complex[] buffer)
     {
         ArgumentNullException.ThrowIfNull(buffer);
-        if (buffer.Length < 1)
-            throw new ArgumentException("Buffer length must be at least 1.", nameof(buffer));
-        if ((buffer.Length & (buffer.Length - 1)) != 0)
-            throw new ArgumentException($"FFT length must be a power of two, got {buffer.Length}.", nameof(buffer));
-        if (buffer.Length > MaxLength)
-            throw new ArgumentException($"FFT length exceeds the maximum length of {MaxLength}.", nameof(buffer));
-
-        // Length 1 is a trivial case - no transformation needed
-        if (buffer.Length == 1)
-            return;
-
-        Forward(buffer.AsSpan());
+        Transform(buffer.AsSpan(), nameof(buffer), inverse: false);
     }
 
     /// <summary>
@@ -46,22 +36,12 @@ public static class Fft
     /// </summary>
     /// <param name="buffer">Frequency-domain signal to transform back to time domain. Must have a power-of-two length.</param>
     /// <exception cref="ArgumentNullException">Thrown when <paramref name="buffer"/> is <see langword="null"/>.</exception>
-    /// <exception cref="ArgumentException">Thrown when <paramref name="buffer"/>.Length is not a power of two or exceeds the maximum length.</exception>
+    /// <exception cref="InvalidFftSizeException">Thrown when <paramref name="buffer"/>.Length is not a positive power of two.</exception>
+    /// <exception cref="ArgumentException">Thrown when <paramref name="buffer"/>.Length exceeds the maximum length, or the buffer is inconsistent with the internal tables.</exception>
     public static void Inverse(Complex[] buffer)
     {
         ArgumentNullException.ThrowIfNull(buffer);
-        if (buffer.Length < 1)
-            throw new ArgumentException("Buffer length must be at least 1.", nameof(buffer));
-        if ((buffer.Length & (buffer.Length - 1)) != 0)
-            throw new ArgumentException($"FFT length must be a power of two, got {buffer.Length}.", nameof(buffer));
-        if (buffer.Length > MaxLength)
-            throw new ArgumentException($"FFT length exceeds the maximum length of {MaxLength}.", nameof(buffer));
-
-        // Length 1 is a trivial case - no transformation needed
-        if (buffer.Length == 1)
-            return;
-
-        Inverse(buffer.AsSpan());
+        Transform(buffer.AsSpan(), nameof(buffer), inverse: true);
 
         // Normalise
         for (int i = 0; i < buffer.Length; i++)
@@ -72,102 +52,81 @@ public static class Fft
     /// Computes the forward FFT (frequency spectrum) in-place using a span.
     /// </summary>
     /// <param name="buffer">Input signal to transform. Must have a power-of-two length.</param>
-    /// <exception cref="ArgumentException">Thrown when <paramref name="buffer"/>.Length is not a power of two or exceeds the maximum length.</exception>
+    /// <exception cref="InvalidFftSizeException">Thrown when <paramref name="buffer"/>.Length is not a positive power of two.</exception>
+    /// <exception cref="ArgumentException">Thrown when <paramref name="buffer"/>.Length exceeds the maximum length, or the buffer is inconsistent with the internal tables.</exception>
     public static void Forward(Span<Complex> buffer)
     {
-        int n = buffer.Length;
-        if (n < 1)
-            throw new ArgumentException("Buffer length must be at least 1.", nameof(buffer));
-        if ((n & (n - 1)) != 0)
-            throw new ArgumentException($"FFT length must be a power of two, got {n}.", nameof(buffer));
-        if (n > MaxLength)
-            throw new ArgumentException($"FFT length exceeds the maximum length of {MaxLength}.", nameof(buffer));
-
-        // Length 1 is a trivial case - no transformation needed
-        if (n == 1)
-            return;
-
-        // Bit-reversal permutation using cached indices
-        int[] bitReversal = GetBitReversal(n);
-        for (int i = 0; i < n; i++)
-        {
-            int j = bitReversal[i];
-            if (i < j)
-            {
-                Complex temp = buffer[i];
-                buffer[i] = buffer[j];
-                buffer[j] = temp;
-            }
-        }
-
-        // Get cached twiddle factors for this length
-        TwiddleFactors twiddle = GetTwiddleFactors(n);
-
-        // Iterative FFT loops
-        for (int len = 2; len <= n; len <<= 1)
-        {
-            int stride = n / len; // stride into twiddle arrays
-            for (int i = 0; i < n; i += len)
-            {
-                for (int j = 0; j < len / 2; j++)
-                {
-                    Complex u = buffer[i + j];
-                    Complex v = buffer[i + j + len / 2] * twiddle.Forward[j * stride];
-                    buffer[i + j] = u + v;
-                    buffer[i + j + len / 2] = u - v;
-                }
-            }
-        }
+        Transform(buffer, nameof(buffer), inverse: false);
     }
 
     /// <summary>
     /// Computes the inverse FFT (time-domain signal) in-place using a span.
     /// </summary>
     /// <param name="buffer">Frequency-domain signal to transform back to time domain. Must have a power-of-two length.</param>
+    /// <exception cref="InvalidFftSizeException">Thrown when <paramref name="buffer"/>.Length is not a positive power of two.</exception>
+    /// <exception cref="ArgumentException">Thrown when <paramref name="buffer"/>.Length exceeds the maximum length, or the buffer is inconsistent with the internal tables.</exception>
     public static void Inverse(Span<Complex> buffer)
     {
+        Transform(buffer, nameof(buffer), inverse: true);
+    }
+
+    /// <summary>
+    /// Validates the length, then runs the radix-2 transform. Any <see cref="IndexOutOfRangeException"/> raised
+    /// while indexing the buffer or its cached tables is rethrown as an <see cref="ArgumentException"/>.
+    /// </summary>
+    private static void Transform(Span<Complex> buffer, string paramName, bool inverse)
+    {
         int n = buffer.Length;
-        if (n < 1)
-            throw new ArgumentException("Buffer length must be at least 1.", nameof(buffer));
-        if ((n & (n - 1)) != 0)
-            throw new ArgumentException($"FFT length must be a power of two, got {n}.", nameof(buffer));
+        if (n < 1 || (n & (n - 1)) != 0)
+            throw new InvalidFftSizeException(n, paramName);
         if (n > MaxLength)
-            throw new ArgumentException($"FFT length exceeds the maximum length of {MaxLength}.", nameof(buffer));
+            throw new ArgumentException($"FFT length exceeds the maximum length of {MaxLength}.", paramName);
 
         // Length 1 is a trivial case - no transformation needed
         if (n == 1)
             return;
 
-        // Bit-reversal permutation using cached indices
-        int[] bitReversal = GetBitReversal(n);
-        for (int i = 0; i < n; i++)
+        try
         {
-            int j = bitReversal[i];
-            if (i < j)
+            // Bit-reversal permutation using cached indices
+            int[] bitReversal = GetBitReversal(n);
+            for (int i = 0; i < n; i++)
             {
-                Complex temp = buffer[i];
-                buffer[i] = buffer[j];
-                buffer[j] = temp;
-            }
-        }
-
-        // Get cached twiddle factors for this length
-        TwiddleFactors twiddle = GetTwiddleFactors(n);
-
-        // Iterative FFT loops (using inverse twiddle factors)
-        for (int len = 2; len <= n; len <<= 1)
-        {
-            int stride = n / len; // stride into twiddle arrays
-            for (int i = 0; i < n; i += len)
-            {
-                for (int j = 0; j < len / 2; j++)
+                int j = bitReversal[i];
+                if (i < j)
                 {
-                    Complex u = buffer[i + j];
-                    Complex v = buffer[i + j + len / 2] * twiddle.Inverse[j * stride];
-                    buffer[i + j] = u + v;
-                    buffer[i + j + len / 2] = u - v;
+                    Complex temp = buffer[i];
+                    buffer[i] = buffer[j];
+                    buffer[j] = temp;
                 }
             }
+
+            // Get cached twiddle factors for this length
+            TwiddleFactors twiddle = GetTwiddleFactors(n);
+            Complex[] factors = inverse ? twiddle.Inverse : twiddle.Forward;
+
+            // Iterative FFT loops
+            for (int len = 2; len <= n; len <<= 1)
+            {
+                int stride = n / len; // stride into twiddle arrays
+                for (int i = 0; i < n; i += len)
+                {
+                    for (int j = 0; j < len / 2; j++)
+                    {
+                        Complex u = buffer[i + j];
+                        Complex v = buffer[i + j + len / 2] * factors[j * stride];
+                        buffer[i + j] = u + v;
+                        buffer[i + j + len / 2] = u - v;
+                    }
+                }
+            }
+        }
+        catch (IndexOutOfRangeException ex)
+        {
+            throw new ArgumentException(
+                $"FFT buffer of length {n} does not match the cached transform tables (index out of range).",
+                paramName,
+                ex);
         }
     }
 

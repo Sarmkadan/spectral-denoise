@@ -1,6 +1,8 @@
 using Xunit;
 using SpectralDenoise;
 using System.Numerics;
+using System.Collections.Generic;
+using System.Reflection;
 
 namespace SpectralDenoise.Tests
 {
@@ -107,9 +109,78 @@ namespace SpectralDenoise.Tests
             {
                 Complex[] buffer = new Complex[length];
 
-                var exception = Assert.Throws<ArgumentException>(() => Fft.Forward(buffer));
+                var exception = Assert.Throws<InvalidFftSizeException>(() => Fft.Forward(buffer));
                 Assert.Contains("power of two", exception.Message, StringComparison.OrdinalIgnoreCase);
                 Assert.Contains(length.ToString(), exception.Message);
+            }
+        }
+
+        /// <summary>
+        /// Tests that Inverse rejects a non-power-of-two array with InvalidFftSizeException carrying the rejected size.
+        /// </summary>
+        [Fact]
+        public void Inverse_NonPowerOfTwoArray_ThrowsInvalidFftSizeException()
+        {
+            var buffer = new Complex[12];
+
+            var exception = Assert.Throws<InvalidFftSizeException>(() => Fft.Inverse(buffer));
+
+            Assert.Equal(12, exception.Size);
+            Assert.Equal("buffer", exception.ParamName);
+            Assert.IsAssignableFrom<ArgumentException>(exception);
+        }
+
+        /// <summary>
+        /// Tests that a zero-length span is rejected as an invalid FFT size, since 0 is not a positive power of two.
+        /// </summary>
+        [Fact]
+        public void Forward_EmptySpan_ThrowsInvalidFftSizeException()
+        {
+            var exception = Assert.Throws<InvalidFftSizeException>(() => Fft.Forward(Span<Complex>.Empty));
+
+            Assert.Equal(0, exception.Size);
+        }
+
+        /// <summary>
+        /// Tests that a cached bit-reversal table too short for its buffer makes Forward throw an ArgumentException
+        /// with a descriptive message, keeping the original IndexOutOfRangeException as the inner exception.
+        /// The poisoned cache entry uses a length no other test uses and is removed in finally.
+        /// </summary>
+        [Fact]
+        public void Forward_BufferMismatchWithCachedTables_ThrowsArgumentExceptionWithInnerIndexException()
+        {
+            const int length = 1 << 18;
+            var cacheField = typeof(Fft).GetField("_bitReversalCache", BindingFlags.NonPublic | BindingFlags.Static);
+            var lockField = typeof(Fft).GetField("_cacheLock", BindingFlags.NonPublic | BindingFlags.Static);
+            Assert.NotNull(cacheField);
+            Assert.NotNull(lockField);
+
+            var cache = (Dictionary<int, int[]>)cacheField!.GetValue(null)!;
+            var cacheLock = lockField!.GetValue(null)!;
+
+            lock (cacheLock)
+            {
+                cache[length] = new int[1]; // too short for a buffer of `length` elements
+            }
+
+            try
+            {
+                var buffer = new Complex[length];
+
+                var exception = Assert.Throws<ArgumentException>(() => Fft.Forward(buffer));
+
+                Assert.IsNotType<InvalidFftSizeException>(exception);
+                Assert.Contains("does not match", exception.Message);
+                Assert.Contains(length.ToString(), exception.Message);
+                Assert.Equal("buffer", exception.ParamName);
+                Assert.IsType<IndexOutOfRangeException>(exception.InnerException);
+            }
+            finally
+            {
+                lock (cacheLock)
+                {
+                    cache.Remove(length);
+                }
             }
         }
 
