@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace SpectralDenoise;
 
@@ -30,6 +32,7 @@ public sealed class AudioPipelineBuilder
     private double _spectralFloor = PipelineOptions.Default.SpectralFloor;
     private DenoiseMode _mode = DenoiseMode.SpectralSubtraction;
     private NoiseProfile? _noiseProfile;
+    private ILogger<AudioPipeline> _logger = NullLogger<AudioPipeline>.Instance;
 
     /// <summary>
     /// Sets the audio sample rate in Hz. Must match the sample rate of the noise profile. Default = 44100.
@@ -108,6 +111,19 @@ public sealed class AudioPipelineBuilder
     }
 
     /// <summary>
+    /// Sets the logger the built pipeline reports to. Defaults to a logger that discards all events.
+    /// </summary>
+    /// <param name="logger">Logger receiving pipeline, stage and noise-profile events.</param>
+    /// <returns>This builder, for chaining.</returns>
+    /// <exception cref="ArgumentNullException">Thrown when <paramref name="logger"/> is null.</exception>
+    public AudioPipelineBuilder WithLogger(ILogger<AudioPipeline> logger)
+    {
+        ArgumentNullException.ThrowIfNull(logger);
+        _logger = logger;
+        return this;
+    }
+
+    /// <summary>
     /// Validates the configuration and creates the pipeline.
     /// </summary>
     /// <returns>A new <see cref="AudioPipeline"/> whose single stage is a spectral subtractor or Wiener filter bound to the noise profile.</returns>
@@ -151,7 +167,9 @@ public sealed class AudioPipelineBuilder
         }
 
         var stage = new ProfiledSubtractionStage(subtractor, (double[])profile.Magnitudes.Clone(), _sampleRate);
-        return new AudioPipeline(options, AudioPipelineBuilderConstants.DefaultName, stage);
+        var pipeline = new AudioPipeline(_logger, options, AudioPipelineBuilderConstants.DefaultName, stage);
+        pipeline.LogNoiseProfile(profile);
+        return pipeline;
     }
 
     private static void AddNoiseProfileProblems(List<string> problems, NoiseProfile profile, PipelineOptions options)

@@ -49,8 +49,8 @@ public static class AudioPipelineExtensions
         processors[pipeline.Processors.Count] = processor;
 
         return pipeline.Options is { } options
-            ? new AudioPipeline(options, pipeline.Name, processors)
-            : new AudioPipeline(pipeline.Name, processors);
+            ? new AudioPipeline(pipeline.Logger, options, pipeline.Name, processors)
+            : new AudioPipeline(pipeline.Logger, pipeline.Name, processors);
     }
 
     /// <summary>

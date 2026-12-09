@@ -1,6 +1,8 @@
 using System;
 using System.Diagnostics;
 using System.IO;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace SpectralDenoise;
 
@@ -11,6 +13,7 @@ public sealed class AudioPipeline : IAudioProcessor
 {
     private readonly IAudioProcessor[] _processors;
     private readonly string? _name;
+    private readonly ILogger<AudioPipeline> _logger;
 
     /// <summary>
     /// Initializes a new audio processing pipeline.
@@ -19,7 +22,7 @@ public sealed class AudioPipeline : IAudioProcessor
     /// <exception cref="ArgumentNullException">Thrown when processors array is null.</exception>
     /// <exception cref="ArgumentException">Thrown when processors array is empty or contains null processors.</exception>
     public AudioPipeline(params IAudioProcessor[] processors)
-        : this(null, processors)
+        : this(NullLogger<AudioPipeline>.Instance, (PipelineOptions?)null, (string?)null, processors)
     {
     }
 
@@ -31,19 +34,8 @@ public sealed class AudioPipeline : IAudioProcessor
     /// <exception cref="ArgumentNullException">Thrown when processors array is null.</exception>
     /// <exception cref="ArgumentException">Thrown when processors array is empty or contains null processors.</exception>
     public AudioPipeline(string? name, params IAudioProcessor[] processors)
+        : this(NullLogger<AudioPipeline>.Instance, (PipelineOptions?)null, name, processors)
     {
-        ArgumentNullException.ThrowIfNull(processors);
-
-        if (processors.Length == 0)
-            throw new ArgumentException("Pipeline must contain at least one processor.", nameof(processors));
-
-        foreach (var processor in processors)
-        {
-            ArgumentNullException.ThrowIfNull(processor);
-        }
-
-        _processors = processors;
-        _name = name;
     }
 
     /// <summary>
@@ -55,7 +47,7 @@ public sealed class AudioPipeline : IAudioProcessor
     /// <exception cref="ArgumentNullException">Thrown when processors array is null.</exception>
     /// <exception cref="ArgumentException">Thrown when processors array is empty or contains null processors.</exception>
     public AudioPipeline(PipelineOptions options, params IAudioProcessor[] processors)
-        : this(options, null, processors)
+        : this(NullLogger<AudioPipeline>.Instance, options, (string?)null, processors)
     {
     }
 
@@ -69,9 +61,68 @@ public sealed class AudioPipeline : IAudioProcessor
     /// <exception cref="ArgumentNullException">Thrown when processors array is null.</exception>
     /// <exception cref="ArgumentException">Thrown when processors array is empty or contains null processors.</exception>
     public AudioPipeline(PipelineOptions options, string? name, params IAudioProcessor[] processors)
-        : this(name, processors)
+        : this(NullLogger<AudioPipeline>.Instance, options, name, processors)
     {
-        options.EnsureValid();
+    }
+
+    /// <summary>
+    /// Initializes a new audio processing pipeline that reports its progress to <paramref name="logger"/>.
+    /// </summary>
+    /// <param name="logger">Logger for pipeline start/finish (Information), per-stage timing and noise-profile stats (Debug).</param>
+    /// <param name="processors">Array of audio processors to chain together. Processors are applied in order.</param>
+    /// <exception cref="ArgumentNullException">Thrown when <paramref name="logger"/> or processors array is null.</exception>
+    /// <exception cref="ArgumentException">Thrown when processors array is empty or contains null processors.</exception>
+    public AudioPipeline(ILogger<AudioPipeline> logger, params IAudioProcessor[] processors)
+        : this(logger, (PipelineOptions?)null, (string?)null, processors)
+    {
+    }
+
+    /// <summary>
+    /// Initializes a new named audio processing pipeline that reports its progress to <paramref name="logger"/>.
+    /// </summary>
+    /// <param name="logger">Logger for pipeline start/finish (Information), per-stage timing and noise-profile stats (Debug).</param>
+    /// <param name="name">Optional descriptive name for the pipeline (useful for debugging and log output).</param>
+    /// <param name="processors">Array of audio processors to chain together. Processors are applied in order.</param>
+    /// <exception cref="ArgumentNullException">Thrown when <paramref name="logger"/> or processors array is null.</exception>
+    /// <exception cref="ArgumentException">Thrown when processors array is empty or contains null processors.</exception>
+    public AudioPipeline(ILogger<AudioPipeline> logger, string? name, params IAudioProcessor[] processors)
+        : this(logger, (PipelineOptions?)null, name, processors)
+    {
+    }
+
+    /// <summary>
+    /// Initializes a new named audio processing pipeline with validated options that reports its progress to <paramref name="logger"/>.
+    /// </summary>
+    /// <param name="logger">Logger for pipeline start/finish (Information), per-stage timing and noise-profile stats (Debug).</param>
+    /// <param name="options">Pipeline options, checked against every rule before the pipeline is created.</param>
+    /// <param name="name">Optional descriptive name for the pipeline (useful for debugging and log output).</param>
+    /// <param name="processors">Array of audio processors to chain together. Processors are applied in order.</param>
+    /// <exception cref="InvalidPipelineOptionsException">Thrown when one or more option rules are violated; lists all of them.</exception>
+    /// <exception cref="ArgumentNullException">Thrown when <paramref name="logger"/> or processors array is null.</exception>
+    /// <exception cref="ArgumentException">Thrown when processors array is empty or contains null processors.</exception>
+    public AudioPipeline(ILogger<AudioPipeline> logger, PipelineOptions options, string? name, params IAudioProcessor[] processors)
+        : this(logger, (PipelineOptions?)options, name, processors)
+    {
+    }
+
+    private AudioPipeline(ILogger<AudioPipeline> logger, PipelineOptions? options, string? name, IAudioProcessor[] processors)
+    {
+        ArgumentNullException.ThrowIfNull(logger);
+        ArgumentNullException.ThrowIfNull(processors);
+
+        if (processors.Length == 0)
+            throw new ArgumentException("Pipeline must contain at least one processor.", nameof(processors));
+
+        foreach (var processor in processors)
+        {
+            ArgumentNullException.ThrowIfNull(processor);
+        }
+
+        options?.EnsureValid();
+
+        _logger = logger;
+        _processors = processors;
+        _name = name;
         Options = options;
     }
 
@@ -111,6 +162,10 @@ public sealed class AudioPipeline : IAudioProcessor
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(sampleRate, 0);
         ArgumentOutOfRangeException.ThrowIfEqual(samples.Length, 0);
 
+        string pipelineName = _name ?? nameof(AudioPipeline);
+        Stopwatch total = Stopwatch.StartNew();
+        AudioPipelineLog.PipelineStarted(_logger, pipelineName, samples.Length, sampleRate, _processors.Length);
+
         float[] current = samples;
 
         for (int index = 0; index < _processors.Length; index++)
@@ -127,11 +182,44 @@ public sealed class AudioPipeline : IAudioProcessor
                 throw new ProcessingException(stage, FormatStageMessage(stage, ex), ex);
             }
             stopwatch.Stop();
+            AudioPipelineLog.StageCompleted(_logger, index, stage, stopwatch.Elapsed.TotalMilliseconds);
             OnProcessorCompleted?.Invoke(_name ?? stage, index, stopwatch.Elapsed);
         }
 
+        total.Stop();
+        AudioPipelineLog.PipelineFinished(_logger, pipelineName, current.Length, total.Elapsed.TotalMilliseconds);
+
         return current;
     }
+
+    /// <summary>
+    /// Logs summary statistics of the noise profile this pipeline's denoising stage is bound to (Debug level).
+    /// Statistics are computed only when Debug logging is enabled.
+    /// </summary>
+    /// <param name="profile">Noise profile whose magnitudes are summarized.</param>
+    internal void LogNoiseProfile(NoiseProfile profile)
+    {
+        ArgumentNullException.ThrowIfNull(profile);
+
+        if (!_logger.IsEnabled(LogLevel.Debug) || profile.Magnitudes.Length == 0)
+        {
+            return;
+        }
+
+        AudioPipelineLog.NoiseProfileStats(
+            _logger,
+            profile.Magnitudes.Length,
+            profile.FrameSize,
+            profile.Hop,
+            profile.SampleRate,
+            profile.Magnitudes.Average(),
+            profile.Magnitudes.Max());
+    }
+
+    /// <summary>
+    /// Gets the logger this pipeline reports to. Used when a derived pipeline keeps the same logging destination.
+    /// </summary>
+    internal ILogger<AudioPipeline> Logger => _logger;
 
     /// <summary>
     /// Reads a mono WAV file, runs it through the pipeline, and writes the result as a mono WAV file.
