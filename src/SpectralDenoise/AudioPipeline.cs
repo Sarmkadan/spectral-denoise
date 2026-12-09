@@ -1,5 +1,6 @@
 using System;
 using System.Diagnostics;
+using System.IO;
 
 namespace SpectralDenoise;
 
@@ -103,6 +104,7 @@ public sealed class AudioPipeline : IAudioProcessor
     /// <returns>Processed audio signal after passing through all pipeline stages.</returns>
     /// <exception cref="ArgumentNullException">Thrown when samples is null.</exception>
     /// <exception cref="ArgumentException">Thrown when samples is empty or sampleRate is not positive.</exception>
+    /// <exception cref="ProcessingException">Thrown when a processor fails. <see cref="DenoiseException.Stage"/> is the processor type name; the original exception is the inner exception.</exception>
     public float[] Process(float[] samples, int sampleRate)
     {
         ArgumentNullException.ThrowIfNull(samples);
@@ -114,14 +116,73 @@ public sealed class AudioPipeline : IAudioProcessor
         for (int index = 0; index < _processors.Length; index++)
         {
             IAudioProcessor processor = _processors[index];
+            string stage = processor.GetType().Name;
             Stopwatch stopwatch = Stopwatch.StartNew();
-            current = processor.Process(current, sampleRate);
+            try
+            {
+                current = processor.Process(current, sampleRate);
+            }
+            catch (Exception ex) when (ex is not DenoiseException)
+            {
+                throw new ProcessingException(stage, FormatStageMessage(stage, ex), ex);
+            }
             stopwatch.Stop();
-            OnProcessorCompleted?.Invoke(_name ?? processor.GetType().Name, index, stopwatch.Elapsed);
+            OnProcessorCompleted?.Invoke(_name ?? stage, index, stopwatch.Elapsed);
         }
 
         return current;
     }
+
+    /// <summary>
+    /// Reads a mono WAV file, runs it through the pipeline, and writes the result as a mono WAV file.
+    /// Failures are rethrown as typed exceptions that name the stage (<c>read</c>, a processor type name, or <c>write</c>).
+    /// </summary>
+    /// <param name="inputPath">Path of the file to read.</param>
+    /// <param name="outputPath">Path of the file to write.</param>
+    /// <param name="reader">Reader used for the input file.</param>
+    /// <param name="writer">Writer used for the output file.</param>
+    /// <exception cref="ArgumentNullException">Thrown when any argument is null.</exception>
+    /// <exception cref="AudioFormatException">Thrown when the input is malformed, in an unsupported format, or contains no samples.</exception>
+    /// <exception cref="ProcessingException">Thrown when reading, a processor, or writing fails.</exception>
+    public void ProcessFile(string inputPath, string outputPath, IAudioFileReader reader, IAudioFileWriter writer)
+    {
+        ArgumentNullException.ThrowIfNull(inputPath);
+        ArgumentNullException.ThrowIfNull(outputPath);
+        ArgumentNullException.ThrowIfNull(reader);
+        ArgumentNullException.ThrowIfNull(writer);
+
+        (float[] samples, int sampleRate) input;
+        try
+        {
+            input = reader.ReadMono(inputPath);
+        }
+        catch (Exception ex) when (ex is not DenoiseException)
+        {
+            // Malformed or unsupported content is a format problem; anything else (missing file, I/O) is a processing failure.
+            throw ex is FormatException or InvalidDataException
+                ? new AudioFormatException(AudioPipelineConstants.ReadStage, FormatStageMessage(AudioPipelineConstants.ReadStage, ex), ex)
+                : new ProcessingException(AudioPipelineConstants.ReadStage, FormatStageMessage(AudioPipelineConstants.ReadStage, ex), ex);
+        }
+
+        if (input.samples.Length == 0)
+        {
+            throw new AudioFormatException(AudioPipelineConstants.ReadStage, AudioPipelineConstants.EmptyInputMessage);
+        }
+
+        float[] output = Process(input.samples, input.sampleRate);
+
+        try
+        {
+            writer.WriteMono(outputPath, output, input.sampleRate);
+        }
+        catch (Exception ex) when (ex is not DenoiseException)
+        {
+            throw new ProcessingException(AudioPipelineConstants.WriteStage, FormatStageMessage(AudioPipelineConstants.WriteStage, ex), ex);
+        }
+    }
+
+    private static string FormatStageMessage(string stage, Exception ex)
+        => string.Format(System.Globalization.CultureInfo.InvariantCulture, AudioPipelineConstants.StageFailedMessage, stage, ex.Message);
 
     /// <summary>
     /// Reset all processors in the pipeline.
