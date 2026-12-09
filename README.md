@@ -100,6 +100,27 @@ dotnet run --project src/SpectralDenoise -- denoise sample.wav clean.wav
 
 The tool prints input vs output RMS so you get a rough before/after number.
 
+## Benchmarks
+
+`benchmarks/SpectralDenoise.Benchmarks` is a [BenchmarkDotNet](https://benchmarkdotnet.org) project.
+`FftBenchmarks` measures `Fft.Forward` and `Fft.Inverse` for sizes 256, 1024, 4096 and 16384,
+with `[MemoryDiagnoser]` reporting allocations per call.
+
+```bash
+# run all FFT benchmarks (Release build is required for meaningful numbers)
+dotnet run -c Release --project benchmarks/SpectralDenoise.Benchmarks -- --filter "*FftBenchmarks*"
+
+# quicker, noisier run for a sanity check
+dotnet run -c Release --project benchmarks/SpectralDenoise.Benchmarks -- --filter "*FftBenchmarks*" --job short
+
+# list everything available
+dotnet run -c Release --project benchmarks/SpectralDenoise.Benchmarks -- --list flat
+```
+
+The transforms work in place, so each invocation first restores the buffer from a template. The
+`Copy baseline (restore only)` row measures that restore; subtract it from the Forward/Inverse rows to
+estimate pure transform cost. Results are written to `BenchmarkDotNet.Artifacts/` in the current directory.
+
 ## Choosing an algorithm
 
 Both methods live on `SpectralSubtractor` and are picked with `Mode` (`DenoiseMode`).

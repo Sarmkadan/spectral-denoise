@@ -1,1 +1,12 @@
-<Solution> <Folder Name="/src/"> <Project Path="src/SpectralDenoise/SpectralDenoise.csproj" /> </Folder> <Folder Name="/tests/"> <Project Path="tests/SpectralDenoise.Tests/SpectralDenoise.Tests.csproj" /> <Project Path="tests/SpectralDenoise.IntegrationTests/SpectralDenoise.IntegrationTests.csproj" /> </Folder> </Solution>
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/SpectralDenoise/SpectralDenoise.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/SpectralDenoise.Tests/SpectralDenoise.Tests.csproj" />
+    <Project Path="tests/SpectralDenoise.IntegrationTests/SpectralDenoise.IntegrationTests.csproj" />
+  </Folder>
+  <Folder Name="/benchmarks/">
+    <Project Path="benchmarks/SpectralDenoise.Benchmarks/SpectralDenoise.Benchmarks.csproj" />
+  </Folder>
+</Solution>
