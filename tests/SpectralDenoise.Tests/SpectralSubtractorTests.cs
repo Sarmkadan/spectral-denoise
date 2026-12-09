@@ -299,5 +299,67 @@ namespace SpectralDenoise.Tests
 
             Assert.Equal(signal.Length, output.Length);
         }
+
+        /// <summary>
+        /// Synchronous progress sink that cancels the supplied source after the first report.
+        /// (<see cref="Progress{T}"/> posts callbacks asynchronously, which would make the cancel point nondeterministic.)
+        /// </summary>
+        private sealed class CancelAfterFirstReport : IProgress<double>
+        {
+            private readonly CancellationTokenSource _cts;
+
+            public int Reports { get; private set; }
+
+            public CancelAfterFirstReport(CancellationTokenSource cts) => _cts = cts;
+
+            public void Report(double value)
+            {
+                Reports++;
+                _cts.Cancel();
+            }
+        }
+
+        /// <summary>
+        /// Verifies that Process observes cancellation between frames: the token is canceled from the progress callback
+        /// after the first frame, so the next frame boundary must throw OperationCanceledException.
+        /// </summary>
+        [Fact]
+        public void Process_CanceledMidProcessing_ThrowsOperationCanceledException()
+        {
+            var sub = new SpectralSubtractor(FrameSize, Hop);
+            var noiseProfile = new double[FrameSize / 2 + 1];
+            Array.Fill(noiseProfile, 0.01);
+            var signal = GenerateSine(FrameSize * 16);
+
+            using var cts = new CancellationTokenSource();
+            var progress = new CancelAfterFirstReport(cts);
+
+            Assert.Throws<OperationCanceledException>(() =>
+                sub.Process(signal.AsSpan(), noiseProfile, progress, cts.Token));
+
+            // Exactly one frame completed before the cancellation was observed at the next frame boundary.
+            Assert.Equal(1, progress.Reports);
+        }
+
+        /// <summary>
+        /// Verifies that ProcessBlock checks the token before transforming a frame, so a token that is already
+        /// canceled causes OperationCanceledException once enough input has arrived to form a frame.
+        /// </summary>
+        [Fact]
+        public void ProcessBlock_CanceledToken_ThrowsOperationCanceledException()
+        {
+            var sub = new SpectralSubtractor(FrameSize, Hop);
+            var noiseProfile = new double[FrameSize / 2 + 1];
+            Array.Fill(noiseProfile, 0.01);
+            var state = sub.CreateStreamingState();
+            var input = GenerateSine(FrameSize * 4);
+            var output = new float[input.Length];
+
+            using var cts = new CancellationTokenSource();
+            cts.Cancel();
+
+            Assert.Throws<OperationCanceledException>(() =>
+                sub.ProcessBlock(input.AsSpan(), state, output.AsSpan(), 0, noiseProfile, null, cts.Token));
+        }
     }
 }

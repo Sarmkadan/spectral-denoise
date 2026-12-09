@@ -410,6 +410,20 @@ public sealed class SpectralSubtractor : ISpectralProcessor, ISpectralSubtractor
     /// <param name="progress">Optional progress reporter (fraction of frames processed)</param>
     /// <exception cref="ArgumentException">Thrown when noise profile length doesn't match frame size.</exception>
     public float[] Process(ReadOnlySpan<float> signal, double[] noiseProfile, IProgress<double>? progress = null)
+        => Process(signal, noiseProfile, progress, CancellationToken.None);
+
+    /// <summary>
+    /// Denoise a whole mono signal via overlap‑add, observing a cancellation token.
+    /// Cancellation is checked at the start of every frame; if requested, an
+    /// <see cref="OperationCanceledException"/> is thrown before that frame is processed.
+    /// </summary>
+    /// <param name="signal">Input signal</param>
+    /// <param name="noiseProfile">Noise magnitude profile</param>
+    /// <param name="progress">Optional progress reporter (fraction of frames processed)</param>
+    /// <param name="cancellationToken">Token used to cancel processing between frames</param>
+    /// <exception cref="ArgumentException">Thrown when noise profile length doesn't match frame size.</exception>
+    /// <exception cref="OperationCanceledException">Thrown when <paramref name="cancellationToken"/> is canceled.</exception>
+    public float[] Process(ReadOnlySpan<float> signal, double[] noiseProfile, IProgress<double>? progress, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(noiseProfile);
         int bins = _frameSize / 2 + 1;
@@ -439,6 +453,8 @@ public sealed class SpectralSubtractor : ISpectralProcessor, ISpectralSubtractor
 
         for (int start = 0; start + _frameSize <= padded.Length; start += _hop)
         {
+            cancellationToken.ThrowIfCancellationRequested();
+
             AnalyzeInto(padded.AsSpan(start, _frameSize));
             var spec = _analysisBuffer;
 
@@ -555,6 +571,33 @@ public sealed class SpectralSubtractor : ISpectralProcessor, ISpectralSubtractor
         int outputOffset,
         double[] noiseProfile,
         IProgress<double>? progress = null)
+        => ProcessBlock(input, state, output, outputOffset, noiseProfile, progress, CancellationToken.None);
+
+    /// <summary>
+    /// Processes audio incrementally using a streaming state, observing a cancellation token.
+    /// Cancellation is checked before every frame is transformed; if requested, an
+    /// <see cref="OperationCanceledException"/> is thrown. Frames completed before the
+    /// cancellation remain written to <paramref name="output"/> and to <paramref name="state"/>.
+    /// </summary>
+    /// <param name="input">Input audio samples (can be shorter than frameSize)</param>
+    /// <param name="state">Streaming state from previous calls</param>
+    /// <param name="output">Output buffer to write processed samples to</param>
+    /// <param name="outputOffset">Starting offset in output buffer</param>
+    /// <param name="noiseProfile">Noise profile to use for denoising</param>
+    /// <param name="progress">Optional progress reporter</param>
+    /// <param name="cancellationToken">Token used to cancel processing between frames</param>
+    /// <returns>The number of samples written to the output buffer</returns>
+    /// <exception cref="ArgumentNullException">Thrown when state or noiseProfile is null</exception>
+    /// <exception cref="ArgumentException">Thrown when noise profile length doesn't match frame size</exception>
+    /// <exception cref="OperationCanceledException">Thrown when <paramref name="cancellationToken"/> is canceled.</exception>
+    public int ProcessBlock(
+        ReadOnlySpan<float> input,
+        StreamingState state,
+        Span<float> output,
+        int outputOffset,
+        double[] noiseProfile,
+        IProgress<double>? progress,
+        CancellationToken cancellationToken)
     {
         if (state == null)
             throw new ArgumentNullException(nameof(state));
@@ -587,6 +630,8 @@ public sealed class SpectralSubtractor : ISpectralProcessor, ISpectralSubtractor
             // When we have a full frame, process it
             if (state._overlapSamples >= state.Hop)
             {
+                cancellationToken.ThrowIfCancellationRequested();
+
                 // Copy overlap buffer to FFT buffer with windowing
                 for (int i = 0; i < state.FrameSize; i++)
                 {
