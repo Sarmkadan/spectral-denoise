@@ -329,6 +329,22 @@ public class WavFile : IAudioFileReader, IAudioFileWriter
     (float[] samples, int sampleRate) IAudioFileReader.ReadMono(string path) => ReadMono(path);
 
     /// <summary>
+    /// Returns the channel count of a WAV file after validating its header. Samples are not decoded.
+    /// </summary>
+    /// <param name="path">Path to the WAV file.</param>
+    /// <returns>Channel count, between 1 and 8.</returns>
+    /// <exception cref="ArgumentNullException">Thrown if path is null.</exception>
+    /// <exception cref="FileNotFoundException">Thrown if the file does not exist.</exception>
+    /// <exception cref="InvalidDataException">Thrown if the WAV header is invalid or the file is malformed.</exception>
+    public static int ReadChannelCount(string path)
+    {
+        ArgumentNullException.ThrowIfNull(path);
+
+        using var reader = CreateReader(path);
+        return reader.WaveFormat.Channels;
+    }
+
+    /// <summary>
     /// Writes a mono buffer to a 32-bit float WAV file.
     /// </summary>
     /// <param name="path">Destination file path.</param>

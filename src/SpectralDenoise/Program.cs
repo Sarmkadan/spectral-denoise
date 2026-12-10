@@ -234,97 +234,95 @@ static int Denoise(string inPath, string outPath, double noiseSeconds, double al
 {
     IAudioFileReader reader = new WavFile();
     IAudioFileWriter writer = (IAudioFileWriter)reader;
-    SpectralSubtractor sub;
-    double[] profile;
-    int sr;
 
-    // Try to read as stereo first
     try
     {
-        var (left, right, sampleRate) = reader.ReadStereo(inPath);
-        sr = sampleRate;
-        Console.WriteLine($"loaded stereo: {left.Length} samples @ {sr}Hz (left + right)");
-
-        sub = new SpectralSubtractor(frameSize: 1024, hop: 256)
+        var sub = new SpectralSubtractor(frameSize: 1024, hop: 256)
         {
             OverSubtractionFactor = alpha,
             SpectralFloor = floor,
             Mode = mode,
         };
 
-        // Estimate noise profile from the first channel (assuming both channels have similar noise)
-        NoiseSegment noise = SelectNoise(left, sr, noiseSeconds, sub.Hop, leadingNoise);
-        if (noise.Length == 0)
+        if (WavFile.ReadChannelCount(inPath) == 2)
         {
-            Console.Error.WriteLine("Error: Not enough samples to estimate noise profile.");
-            return ExitProcessingFailure;
+            var (left, right, sr) = reader.ReadStereo(inPath);
+            Console.WriteLine($"loaded stereo: {left.Length} samples @ {sr}Hz (left + right)");
+
+            // Estimate noise profile from the first channel (assuming both channels have similar noise)
+            NoiseSegment noise = SelectNoise(left, sr, noiseSeconds, sub.Hop, leadingNoise);
+            if (noise.Length == 0)
+            {
+                Console.Error.WriteLine("Error: Not enough samples to estimate noise profile.");
+                return ExitProcessingFailure;
+            }
+
+            double[] profile = sub.EstimateNoiseProfile(left.AsSpan(noise.Start, noise.Length));
+            Console.WriteLine($"estimated noise profile from {noise.Length} samples ({noiseSeconds}s) at {noise.Start / (double)sr:F2}s");
+
+            // Process each channel independently with progress reporting
+            var leftProgress = new Progress<double>(p => Console.WriteLine($"Left channel progress: {p:P0}"));
+            Console.WriteLine("denoising left channel...");
+            var cleanedLeft = sub.Process(left, profile, leftProgress);
+
+            // Gain smoothing state from the left channel must not leak into the right channel
+            sub.ResetSmoothing();
+
+            var rightProgress = new Progress<double>(p => Console.WriteLine($"Right channel progress: {p:P0}"));
+            Console.WriteLine("denoising right channel...");
+            var cleanedRight = sub.Process(right, profile, rightProgress);
+
+            if (normalizeDbfs is double targetStereo)
+            {
+                // Shared gain keeps the left/right balance intact
+                NormalizePeak(targetStereo, cleanedLeft, cleanedRight);
+            }
+
+            writer.WriteStereo(outPath, cleanedLeft, cleanedRight, sr);
+
+            Console.WriteLine($"wrote {outPath}");
+            Console.WriteLine($"input RMS left: {Rms(left):F5}, right: {Rms(right):F5}");
+            Console.WriteLine($"output RMS left: {Rms(cleanedLeft):F5}, right: {Rms(cleanedRight):F5}");
+            return ExitSuccess;
         }
-
-        profile = sub.EstimateNoiseProfile(left.AsSpan(noise.Start, noise.Length));
-        Console.WriteLine($"estimated noise profile from {noise.Length} samples ({noiseSeconds}s) at {noise.Start / (double)sr:F2}s");
-
-        // Process each channel independently with progress reporting
-        var leftProgress = new Progress<double>(p => Console.WriteLine($"Left channel progress: {p:P0}"));
-        Console.WriteLine("denoising left channel...");
-        var cleanedLeft = sub.Process(left, profile, leftProgress);
-
-        var rightProgress = new Progress<double>(p => Console.WriteLine($"Right channel progress: {p:P0}"));
-        Console.WriteLine("denoising right channel...");
-        var cleanedRight = sub.Process(right, profile, rightProgress);
-
-        if (normalizeDbfs is double targetStereo)
+        else
         {
-            // Shared gain keeps the left/right balance intact
-            NormalizePeak(targetStereo, cleanedLeft, cleanedRight);
+            var (samples, sampleRate) = reader.ReadMono(inPath);
+            int sr = sampleRate;
+            Console.WriteLine($"loaded {samples.Length} samples @ {sr}Hz");
+
+            NoiseSegment noise = SelectNoise(samples, sr, noiseSeconds, sub.Hop, leadingNoise);
+            if (noise.Length == 0)
+            {
+                Console.Error.WriteLine("Error: Not enough samples to estimate noise profile.");
+                return ExitProcessingFailure;
+            }
+
+            double[] profile = sub.EstimateNoiseProfile(samples.AsSpan(noise.Start, noise.Length));
+            Console.WriteLine($"estimated noise profile from {noise.Length} samples ({noiseSeconds}s) at {noise.Start / (double)sr:F2}s");
+
+            var monoProgress = new Progress<double>(p => Console.WriteLine($"Progress: {p:P0}"));
+            var cleaned = sub.Process(samples, profile, monoProgress);
+
+            if (normalizeDbfs is double targetMono)
+            {
+                NormalizePeak(targetMono, cleaned);
+            }
+
+            writer.WriteMono(outPath, cleaned, sr);
+
+            Console.WriteLine($"wrote {outPath}");
+            Console.WriteLine($"input RMS {Rms(samples):F5}");
+            Console.WriteLine($"output RMS {Rms(cleaned):F5}");
+            return ExitSuccess;
         }
-
-        writer.WriteStereo(outPath, cleanedLeft, cleanedRight, sr);
-
-        Console.WriteLine($"wrote {outPath}");
-        Console.WriteLine($"input RMS left: {Rms(left):F5}, right: {Rms(right):F5}");
-        Console.WriteLine($"output RMS left: {Rms(cleanedLeft):F5}, right: {Rms(cleanedRight):F5}");
-        return ExitSuccess;
     }
-    catch (InvalidDataException)
+    catch (Exception ex) when (ex is InvalidDataException or FormatException)
     {
-        // Fall back to mono processing if not stereo
-        var (samples, sampleRate) = reader.ReadMono(inPath);
-        sr = sampleRate;
-        Console.WriteLine($"loaded {samples.Length} samples @ {sr}Hz");
-
-        sub = new SpectralSubtractor(frameSize: 1024, hop: 256)
-        {
-            OverSubtractionFactor = alpha,
-            SpectralFloor = floor,
-            Mode = mode,
-        };
-
-        NoiseSegment noise = SelectNoise(samples, sr, noiseSeconds, sub.Hop, leadingNoise);
-        if (noise.Length == 0)
-        {
-            Console.Error.WriteLine("Error: Not enough samples to estimate noise profile.");
-            return ExitProcessingFailure;
-        }
-
-        profile = sub.EstimateNoiseProfile(samples.AsSpan(noise.Start, noise.Length));
-        Console.WriteLine($"estimated noise profile from {noise.Length} samples ({noiseSeconds}s) at {noise.Start / (double)sr:F2}s");
-
-        var monoProgress = new Progress<double>(p => Console.WriteLine($"Progress: {p:P0}"));
-        var cleaned = sub.Process(samples, profile, monoProgress);
-
-        if (normalizeDbfs is double targetMono)
-        {
-            NormalizePeak(targetMono, cleaned);
-        }
-
-        writer.WriteMono(outPath, cleaned, sr);
-
-        Console.WriteLine($"wrote {outPath}");
-        Console.WriteLine($"input RMS {Rms(samples):F5}");
-        Console.WriteLine($"output RMS {Rms(cleaned):F5}");
-        return ExitSuccess;
+        Console.Error.WriteLine($"Error: Invalid or unsupported WAV file: {ex.Message}");
+        return ExitProcessingFailure;
     }
-    catch (Exception ex) when (ex is not InvalidDataException)
+    catch (Exception ex)
     {
         Console.Error.WriteLine($"Error: Failed to process audio: {ex.Message}");
         return ExitProcessingFailure;
