@@ -896,5 +896,83 @@ public class WavFileTests : IWavFileTests
         Assert.Throws<ArgumentNullException>(() => WavFile.WriteStereo(testFilePath, left, null!, DefaultSampleRate));
     }
 
+    /// <summary>
+    /// Tests that streaming a stereo file whose frame count is not a multiple of the block size yields exactly that many mono samples.
+    /// </summary>
+    [Fact]
+    public void ReadMonoStream_StereoWithPartialFinalBlock_YieldsExactFrameCount()
+    {
+        // Arrange - constant channels so every downmixed sample must equal the mean of the two values
+        var left = new float[StereoStreamFrameCount];
+        var right = new float[StereoStreamFrameCount];
+        Array.Fill(left, StereoStreamLeftValue);
+        Array.Fill(right, StereoStreamRightValue);
+        float expected = (StereoStreamLeftValue + StereoStreamRightValue) / 2;
 
+        string testFilePath = Path.Combine(_testFilesPath, "stereo_partial_block.wav");
+        WavFile.WriteStereo(testFilePath, left, right, DefaultSampleRate);
+
+        // Act
+        long total = 0;
+        int blockCount = 0;
+        foreach (var (samples, sampleRate, _) in WavFile.ReadMonoStream(testFilePath, StereoStreamBlockSize))
+        {
+            Assert.Equal(DefaultSampleRate, sampleRate);
+            Assert.InRange(samples.Length, 1, StereoStreamBlockSize);
+            foreach (float sample in samples)
+                Assert.InRange(sample, expected - QuantizationTolerance, expected + QuantizationTolerance);
+
+            total += samples.Length;
+            blockCount++;
+        }
+
+        // Assert
+        Assert.Equal(StereoStreamFrameCount, total);
+        Assert.Equal((StereoStreamFrameCount + StereoStreamBlockSize - 1) / StereoStreamBlockSize, blockCount);
+    }
+
+    /// <summary>
+    /// Tests that a WAV chunk declaring a size of 0xFFFFFFF0 bytes, which runs past the end of the file, is rejected with an InvalidDataException.
+    /// </summary>
+    [Fact]
+    public async Task ReadMono_ChunkSizeAboveInt32Max_ThrowsInvalidData()
+    {
+        // Arrange - RIFF/WAVE header, then an oversized chunk, then otherwise valid fmt and data chunks
+        string testFilePath = Path.Combine(_testFilesPath, "oversized_chunk.wav");
+        using (var stream = new MemoryStream())
+        using (var writer = new BinaryWriter(stream))
+        {
+            writer.Write(Encoding.ASCII.GetBytes(RiffId));
+            writer.Write(PlaceholderSize);
+            writer.Write(Encoding.ASCII.GetBytes(WaveId));
+
+            writer.Write(Encoding.ASCII.GetBytes(OversizedChunkId));
+            writer.Write(OversizedChunkSize);
+
+            writer.Write(Encoding.ASCII.GetBytes(FmtChunkId));
+            writer.Write(PcmFmtChunkSize);
+            writer.Write(PcmFormatTag);
+            writer.Write(MonoChannels);
+            writer.Write(DefaultSampleRate);
+            writer.Write(ByteRate44100x4Bytes);
+            writer.Write(BlockAlign32Bit);
+            writer.Write(BitsPerSample32);
+
+            writer.Write(Encoding.ASCII.GetBytes(DataChunkId));
+            writer.Write(OneFloatDataSize);
+            writer.Write(0.0f);
+            writer.Flush();
+
+            File.WriteAllBytes(testFilePath, stream.ToArray());
+        }
+
+        // Act - run on a worker so a regression that loops forever fails the test instead of hanging it
+        Task<(float[] samples, int sampleRate)> read = Task.Run(() => WavFile.ReadMono(testFilePath));
+        Task completed = await Task.WhenAny(read, Task.Delay(OversizedChunkTimeoutMs));
+
+        // Assert
+        Assert.Same(read, completed);
+        var exception = await Assert.ThrowsAsync<InvalidDataException>(() => read);
+        Assert.Contains(DeclaredLengthExceedsFileMessage, exception.Message);
+    }
 }

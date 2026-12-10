@@ -105,4 +105,15 @@ internal static class WavFileTestsConstants
     public const int ZeroLengthRiffSize = 44;
     public const int VerySmallRiffSize = 60;
     public const int OneFloatDataSize = 4;
+
+    // Streaming a stereo file whose frame count is not a multiple of the block size
+    public const int StereoStreamFrameCount = 1003;
+    public const int StereoStreamBlockSize = 256;
+    public const float StereoStreamLeftValue = 0.5f;
+    public const float StereoStreamRightValue = -0.25f;
+
+    // Oversized chunk header: size 0xFFFFFFF0 is negative when read as a signed Int32
+    public const uint OversizedChunkSize = 0xFFFFFFF0;
+    public const string OversizedChunkId = "LIST";
+    public const int OversizedChunkTimeoutMs = 10_000;
 }

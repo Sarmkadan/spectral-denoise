@@ -53,17 +53,17 @@ public class WavFile : IAudioFileReader, IAudioFileWriter
         if (span.Length < 44)
             throw new InvalidDataException("File too small to be a valid WAV file.");
 
-        int offset = 0;
+        long offset = 0;
 
         // RIFF header
-        if (Encoding.ASCII.GetString(span.Slice(offset, 4)) != "RIFF")
+        if (Encoding.ASCII.GetString(span.Slice((int)offset, 4)) != "RIFF")
             throw new InvalidDataException("Missing RIFF header.");
         offset += 4;
 
         // Skip overall file size (4 bytes)
         offset += 4;
 
-        if (Encoding.ASCII.GetString(span.Slice(offset, 4)) != "WAVE")
+        if (Encoding.ASCII.GetString(span.Slice((int)offset, 4)) != "WAVE")
             throw new InvalidDataException("Missing WAVE header.");
         offset += 4;
 
@@ -79,11 +79,17 @@ public class WavFile : IAudioFileReader, IAudioFileWriter
 
         while (offset + 8 <= span.Length)
         {
-            string chunkId = Encoding.ASCII.GetString(span.Slice(offset, 4));
+            string chunkId = Encoding.ASCII.GetString(span.Slice((int)offset, 4));
             offset += 4;
 
-            int chunkSize = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(offset, 4));
+            // Chunk sizes are unsigned 32-bit values; a size >= 2^31 must not turn negative.
+            uint chunkSize = BinaryPrimitives.ReadUInt32LittleEndian(span.Slice((int)offset, 4));
             offset += 4;
+
+            // Reject a chunk body that runs past the end of the file. Long arithmetic keeps this check exact.
+            if (offset + chunkSize > span.Length)
+                throw new InvalidDataException(
+                    $"Declared WAV length exceeds file size: chunk '{chunkId}' claims {chunkSize} bytes at offset {offset}, but file is only {span.Length} bytes.");
 
             if (chunkId == "fmt ")
             {
@@ -91,11 +97,11 @@ public class WavFile : IAudioFileReader, IAudioFileWriter
                 if (chunkSize < 16)
                     throw new InvalidDataException("Invalid fmt chunk size.");
 
-                audioFormat = BinaryPrimitives.ReadInt16LittleEndian(span.Slice(offset, 2));
-                channels = BinaryPrimitives.ReadInt16LittleEndian(span.Slice(offset + 2, 2));
-                sampleRate = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(offset + 4, 4));
+                audioFormat = BinaryPrimitives.ReadInt16LittleEndian(span.Slice((int)offset, 2));
+                channels = BinaryPrimitives.ReadInt16LittleEndian(span.Slice((int)offset + 2, 2));
+                sampleRate = BinaryPrimitives.ReadInt32LittleEndian(span.Slice((int)offset + 4, 4));
                 // byteRate (4) and blockAlign (2) are skipped
-                bitsPerSample = BinaryPrimitives.ReadInt16LittleEndian(span.Slice(offset + 14, 2));
+                bitsPerSample = BinaryPrimitives.ReadInt16LittleEndian(span.Slice((int)offset + 14, 2));
 
                 // Validate audio format immediately (before trying to find data chunk)
                 if (audioFormat != 1 && audioFormat != 3)
@@ -263,9 +269,8 @@ public class WavFile : IAudioFileReader, IAudioFileWriter
                 }
 
                 bool isLastBlock = (totalFrames + framesRead) >= totalFramesInFile;
-                int actualFrames = isLastBlock ? framesRead : blockSize;
-                yield return (monoBuffer.AsSpan(0, actualFrames).ToArray(), sampleRate, isLastBlock);
-                totalRead += actualFrames;
+                yield return (monoBuffer.AsSpan(0, framesRead).ToArray(), sampleRate, isLastBlock);
+                totalRead += framesRead;
                 totalFrames += framesRead;
 
                 if (progress != null && totalFramesInFile > 0)
@@ -298,9 +303,14 @@ public class WavFile : IAudioFileReader, IAudioFileWriter
         // For mono files, read directly
         if (reader.WaveFormat.Channels == 1)
         {
-            var samples = new float[reader.Length / sizeof(float)];
-            reader.Read(samples, 0, samples.Length);
-            return (samples, sampleRate);
+            // Read until end of stream: a single Read may return fewer samples than requested.
+            var samples = new List<float>();
+            var readBuffer = new float[Math.Min(sampleRate, 100_000)];
+            int readCount;
+            while ((readCount = reader.Read(readBuffer, 0, readBuffer.Length)) > 0)
+                for (int i = 0; i < readCount; i++)
+                    samples.Add(readBuffer[i]);
+            return (samples.ToArray(), sampleRate);
         }
 
         // For multi-channel files, read and downmix to mono
