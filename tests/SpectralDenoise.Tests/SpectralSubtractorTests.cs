@@ -472,5 +472,40 @@ namespace SpectralDenoise.Tests
             }
             Assert.True(maxError < 1e-4, $"Max deviation from input was {maxError}.");
         }
+
+        /// <summary>
+        /// Verifies that ReleaseMs is honoured in real time at any sample rate: after a noise-to-silence step,
+        /// a bin's gain has covered about 63% of the distance to its target (1 - 1/e) after 100 ms of frames.
+        /// </summary>
+        [Theory]
+        [InlineData(16_000)]
+        [InlineData(48_000)]
+        public void Process_ReleaseAfterNoiseToSilence_Reaches63PercentAt100Ms(int sampleRate)
+        {
+            const int bin = 64;
+            const double releaseMs = 100.0;
+            var sub = new SpectralSubtractor(FrameSize, Hop) { AttackMs = 0, ReleaseMs = releaseMs };
+            var noiseProfile = new double[FrameSize / 2 + 1];
+            var gainsField = typeof(SpectralSubtractor).GetField("_prevGain", BindingFlags.NonPublic | BindingFlags.Instance);
+
+            // Tone centred on bin 64 keeps that bin's target gain at 1 while the "noise" is present.
+            var tone = new float[sampleRate / 4];
+            double toneHz = bin * (double)sampleRate / FrameSize;
+            for (int i = 0; i < tone.Length; i++)
+                tone[i] = (float)Math.Sin(2 * Math.PI * toneHz * i / sampleRate);
+            sub.Process(tone, noiseProfile, null, default, sampleRate);
+            double gainBefore = ((double[])gainsField!.GetValue(sub)!)[bin];
+            Assert.True(gainBefore > 0.99, $"Gain before the step was {gainBefore}; expected ~1.");
+
+            // Silence: every frame is all zeros, so the target gain is 0 and only release smoothing acts.
+            // Process pads (FrameSize - Hop) on each side, so n frames need L = Hop * (n - 3) samples.
+            int frames = (int)Math.Round(releaseMs / 1000.0 * sampleRate / Hop);
+            var silence = new float[Hop * (frames - 3)];
+            sub.Process(silence, noiseProfile, null, default, sampleRate);
+
+            double gainAfter = ((double[])gainsField.GetValue(sub)!)[bin];
+            double reached = 1.0 - gainAfter / gainBefore;
+            Assert.InRange(reached, 0.60, 0.66);
+        }
     }
 }

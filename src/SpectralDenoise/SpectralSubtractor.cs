@@ -77,7 +77,7 @@ public sealed class SpectralSubtractor : ISpectralProcessor, ISpectralSubtractor
     /// preventing musical‑noise zeros. Default = 0.02.
     /// Range: [0, 1] inclusive (the minimum gain applied to each bin).
     /// Validated on assignment: NaN, infinities and values outside [0, 1] throw
-    /// <see cref="ArgumentOutOfRangeException"/>, so <see cref="Process(ReadOnlySpan{float}, double[], IProgress{double}?, CancellationToken)"/> never re-checks it.
+    /// <see cref="ArgumentOutOfRangeException"/>, so <see cref="Process(ReadOnlySpan{float}, double[], IProgress{double}?, CancellationToken, int)"/> never re-checks it.
     /// </summary>
     /// <exception cref="ArgumentOutOfRangeException">Thrown when the value is outside [0, 1] or not a number.</exception>
     [JsonPropertyOrder(4)]
@@ -164,23 +164,24 @@ public sealed class SpectralSubtractor : ISpectralProcessor, ISpectralSubtractor
     }
 
     /// <summary>
-    /// Calculates the one-pole smoothing coefficient from time constant in milliseconds.
+    /// Calculates the one-pole smoothing coefficient applied once per update of the gain, from a time constant in milliseconds.
     /// </summary>
-    /// <param name="timeMs">Time constant in milliseconds</param>
-    /// <param name="sampleRate">Audio sample rate in Hz</param>
-    /// <param name="isAttack">True for attack (rise time), false for release (fall time)</param>
-    /// <returns>Smoothing coefficient (0 to 1)</returns>
-    private static double CalculateSmoothingCoefficient(double timeMs, double sampleRate, bool isAttack)
+    /// <param name="timeMs">Time constant in milliseconds. Values at or below 0 return 1 (no smoothing).</param>
+    /// <param name="sampleRate">Audio sample rate in Hz. Must be positive.</param>
+    /// <param name="isAttack">True for attack (rise time), false for release (fall time).</param>
+    /// <param name="hop">Number of samples between gain updates. Defaults to 1, which gives a per-sample coefficient.</param>
+    /// <returns>Smoothing coefficient in (0, 1] for a positive time constant.</returns>
+    private static double CalculateSmoothingCoefficient(double timeMs, double sampleRate, bool isAttack, int hop = 1)
     {
         if (timeMs <= 0)
             return 1.0; // No smoothing - immediate response
 
         // Convert milliseconds to seconds
         double timeSeconds = timeMs / 1000.0;
-        // Calculate coefficient: coeff = 1 - exp(-1/(tau * fs))
-        // where tau = timeSeconds, fs = sampleRate
+        // Calculate coefficient: coeff = 1 - exp(-hop/(tau * fs))
+        // where tau = timeSeconds, fs = sampleRate, hop = samples per gain update
         double tau = timeSeconds;
-        double coeff = 1.0 - Math.Exp(-1.0 / (tau * sampleRate));
+        double coeff = 1.0 - Math.Exp(-hop / (tau * sampleRate));
 
         return coeff;
     }
@@ -361,7 +362,7 @@ public sealed class SpectralSubtractor : ISpectralProcessor, ISpectralSubtractor
         ArgumentOutOfRangeException.ThrowIfEqual(samples.Length, 0);
         ArgumentNullException.ThrowIfNull(_noiseProfile, nameof(_noiseProfile));
 
-        return Process(samples.AsSpan(), _noiseProfile, null);
+        return Process(samples.AsSpan(), _noiseProfile, null, default, sampleRate);
     }
 
     /// <summary>
@@ -419,17 +420,21 @@ public sealed class SpectralSubtractor : ISpectralProcessor, ISpectralSubtractor
     /// <param name="noiseProfile">Noise magnitude profile</param>
     /// <param name="progress">Optional progress reporter (fraction of frames processed)</param>
     /// <param name="cancellationToken">Token observed once per frame. Defaults to <see cref="CancellationToken.None"/>.</param>
+    /// <param name="sampleRate">Audio sample rate in Hz, used to convert <see cref="AttackMs"/> and <see cref="ReleaseMs"/> into per-frame smoothing. Defaults to 44100.</param>
     /// <returns>A new buffer containing the denoised signal, the same length as <paramref name="signal"/>.</returns>
     /// <exception cref="ArgumentNullException">Thrown when <paramref name="noiseProfile"/> is null.</exception>
     /// <exception cref="ArgumentException">Thrown when noise profile length doesn't match frame size.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">Thrown when <paramref name="sampleRate"/> is not positive.</exception>
     /// <exception cref="OperationCanceledException">Thrown when <paramref name="cancellationToken"/> is canceled.</exception>
     public float[] Process(
         ReadOnlySpan<float> signal,
         double[] noiseProfile,
         IProgress<double>? progress = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        int sampleRate = SpectralSubtractorConstants.DefaultSampleRate)
     {
         ArgumentNullException.ThrowIfNull(noiseProfile);
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(sampleRate, 0);
         int bins = _frameSize / 2 + 1;
         if (noiseProfile.Length != bins)
             throw new ArgumentException("Noise profile bin count does not match frame size.");
@@ -438,7 +443,7 @@ public sealed class SpectralSubtractor : ISpectralProcessor, ISpectralSubtractor
         var gainSnapshot = (double[])_prevGain.Clone();
         try
         {
-            var output = ProcessCore(signal, noiseProfile, progress, cancellationToken);
+            var output = ProcessCore(signal, noiseProfile, progress, cancellationToken, sampleRate);
 
             // Store noise profile for the IAudioProcessor.Process method (only on success).
             _noiseProfile = noiseProfile;
@@ -480,7 +485,8 @@ public sealed class SpectralSubtractor : ISpectralProcessor, ISpectralSubtractor
         ReadOnlySpan<float> signal,
         double[] noiseProfile,
         IProgress<double>? progress,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        int sampleRate)
     {
         int bins = _frameSize / 2 + 1;
 
@@ -491,9 +497,8 @@ public sealed class SpectralSubtractor : ISpectralProcessor, ISpectralSubtractor
 
         var paddedOutput = new float[padded.Length];
 
-        double sampleRate = SpectralSubtractorConstants.DefaultSampleRate; // Standard sample rate for time constant calculations
-        double attackCoeff = CalculateSmoothingCoefficient(AttackMs, sampleRate, isAttack: true);
-        double releaseCoeff = CalculateSmoothingCoefficient(ReleaseMs, sampleRate, isAttack: false);
+        double attackCoeff = CalculateSmoothingCoefficient(AttackMs, sampleRate, isAttack: true, hop: _hop);
+        double releaseCoeff = CalculateSmoothingCoefficient(ReleaseMs, sampleRate, isAttack: false, hop: _hop);
 
         // Determine total number of frames for progress reporting
         int totalFrames = 0;

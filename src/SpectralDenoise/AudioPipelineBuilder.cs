@@ -201,7 +201,7 @@ public sealed class AudioPipelineBuilder
 
     /// <summary>
     /// Pipeline stage that runs a <see cref="SpectralSubtractor"/> against a fixed noise spectrum.
-    /// Calling <see cref="SpectralSubtractor.Process(ReadOnlySpan{float}, double[], IProgress{double}?, CancellationToken)"/>
+    /// Calling <see cref="SpectralSubtractor.Process(ReadOnlySpan{float}, double[], IProgress{double}?, CancellationToken, int)"/>
     /// directly keeps the profile explicit, instead of relying on the subtractor's hidden stored profile.
     /// </summary>
     private sealed class ProfiledSubtractionStage : IAudioProcessor
