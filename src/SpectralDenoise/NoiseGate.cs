@@ -9,7 +9,8 @@ namespace SpectralDenoise;
 /// </summary>
 public sealed class NoiseGate : IAudioProcessor
 {
-    private readonly float _thresholdDb;
+    private readonly int _sampleRate;
+    private readonly float _thresholdLinear;
     private readonly float _attackCoeff;
     private readonly float _releaseCoeff;
     private float _currentGain = 1.0f;
@@ -34,7 +35,8 @@ public sealed class NoiseGate : IAudioProcessor
         ArgumentOutOfRangeException.ThrowIfLessThan(releaseMs, NoiseGateConstants.MinReleaseMs);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(releaseMs, 5000f);
 
-        _thresholdDb = thresholdDb;
+        _sampleRate = sampleRate;
+        _thresholdLinear = DecibelsToLinear(thresholdDb);
 
         // Convert times to coefficients
         // attack/release are exponential smoothing coefficients
@@ -46,34 +48,38 @@ public sealed class NoiseGate : IAudioProcessor
     /// Process a signal through the noise gate.
     /// </summary>
     /// <param name="samples">Input audio signal</param>
-    /// <param name="sampleRate">Audio sample rate in Hz</param>
+    /// <param name="sampleRate">Audio sample rate in Hz. Must equal the sample rate passed to the constructor,
+    /// because the attack and release coefficients are computed from it.</param>
     /// <returns>Gated output signal</returns>
     /// <exception cref="ArgumentNullException">Thrown when samples is null.</exception>
-    /// <exception cref="ArgumentException">Thrown when samples is empty or sampleRate is not positive.</exception>
+    /// <exception cref="ArgumentException">Thrown when samples is empty, sampleRate is not positive, or sampleRate differs from the constructor's sample rate.</exception>
     public float[] Process(float[] samples, int sampleRate)
     {
         ArgumentNullException.ThrowIfNull(samples);
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(sampleRate, 0);
         ArgumentOutOfRangeException.ThrowIfEqual(samples.Length, 0);
+        if (sampleRate != _sampleRate)
+        {
+            throw new ArgumentException(
+                $"Sample rate {sampleRate} Hz does not match the gate's configured sample rate of {_sampleRate} Hz.",
+                nameof(sampleRate));
+        }
 
         var output = new float[samples.Length];
 
         for (int i = 0; i < samples.Length; i++)
         {
-            // Convert threshold from dB to linear amplitude
-            float thresholdLinear = DecibelsToLinear(_thresholdDb);
-
             // Get current sample
             float sample = samples[i];
             float absSample = Math.Abs(sample);
 
             // Calculate desired gain based on current level
-            float desiredGain = absSample > thresholdLinear ? 1.0f : 0.0f;
+            float desiredGain = absSample > _thresholdLinear ? 1.0f : 0.0f;
 
-            // Apply attack/release smoothing
-            // Use faster coefficient based on whether we're opening or closing
+            // Apply attack/release smoothing (one-pole: g = coeff * g + (1 - coeff) * desired).
+            // Use the attack coefficient when opening and the release coefficient when closing.
             float coeff = desiredGain > _currentGain ? _attackCoeff : _releaseCoeff;
-            _currentGain = desiredGain + _currentGain * (1.0f - coeff);
+            _currentGain = coeff * _currentGain + (1.0f - coeff) * desiredGain;
 
             // Apply gain to output
             output[i] = sample * _currentGain;
