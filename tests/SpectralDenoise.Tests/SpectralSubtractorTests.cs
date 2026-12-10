@@ -426,6 +426,77 @@ namespace SpectralDenoise.Tests
         }
 
         /// <summary>
+        /// Feeds the input through ProcessBlock in pseudo-random block sizes (1, 100 or 777 samples) and returns
+        /// every sample emitted. Output length is floor(input.Length / Hop) * Hop.
+        /// </summary>
+        private static float[] StreamInRandomBlocks(SpectralSubtractor sub, float[] input, double[] noiseProfile, int seed)
+        {
+            var state = sub.CreateStreamingState();
+            var output = new float[input.Length];
+            var rnd = new Random(seed);
+            int[] blockSizes = { 1, 100, 777 };
+            int pos = 0;
+            int written = 0;
+            while (pos < input.Length)
+            {
+                int len = Math.Min(blockSizes[rnd.Next(blockSizes.Length)], input.Length - pos);
+                written += sub.ProcessBlock(input.AsSpan(pos, len), state, output.AsSpan(), written, noiseProfile);
+                pos += len;
+            }
+
+            Array.Resize(ref output, written);
+            return output;
+        }
+
+        /// <summary>
+        /// Verifies that streaming a signal in random block sizes with an all-zero noise profile and SpectralFloor = 1
+        /// reconstructs the input delayed by FrameSize - Hop samples, and that the leading zero-padded outputs are silent.
+        /// </summary>
+        [Fact]
+        public void ProcessBlock_RandomBlockSizes_ReconstructsInputDelayedByFrameMinusHop()
+        {
+            int latency = FrameSize - Hop;
+            var sub = new SpectralSubtractor(FrameSize, Hop) { SpectralFloor = 1.0 };
+            var noiseProfile = new double[FrameSize / 2 + 1];
+            var input = GenerateWhiteNoise(FrameSize * 8 + 123, seed: 7);
+
+            float[] streamed = StreamInRandomBlocks(sub, input, noiseProfile, seed: 11);
+
+            Assert.Equal(input.Length / Hop * Hop, streamed.Length);
+            for (int m = 0; m < latency; m++)
+                Assert.InRange(streamed[m], -1e-4f, 1e-4f);
+            for (int m = latency; m < streamed.Length; m++)
+            {
+                double diff = streamed[m] - input[m - latency];
+                Assert.True(Math.Abs(diff) <= 1e-4, $"Sample {m}: streamed {streamed[m]} vs input {input[m - latency]}");
+            }
+        }
+
+        /// <summary>
+        /// Verifies that streaming output matches Process() on the interior region (where every sample has full
+        /// overlap in both paths), after accounting for the FrameSize - Hop streaming delay.
+        /// </summary>
+        [Fact]
+        public void ProcessBlock_RandomBlockSizes_MatchesProcessOnInterior()
+        {
+            int latency = FrameSize - Hop;
+            var noiseProfile = new double[FrameSize / 2 + 1];
+            var input = GenerateWhiteNoise(FrameSize * 8 + 123, seed: 7);
+
+            var batch = new SpectralSubtractor(FrameSize, Hop) { SpectralFloor = 1.0 };
+            float[] expected = batch.Process(input.AsSpan(), noiseProfile, sampleRate: SampleRate);
+
+            var streamingSub = new SpectralSubtractor(FrameSize, Hop) { SpectralFloor = 1.0 };
+            float[] streamed = StreamInRandomBlocks(streamingSub, input, noiseProfile, seed: 11);
+
+            for (int n = FrameSize; n < input.Length - FrameSize; n++)
+            {
+                double diff = streamed[n + latency] - expected[n];
+                Assert.True(Math.Abs(diff) <= 1e-4, $"Sample {n}: streamed {streamed[n + latency]} vs process {expected[n]}");
+            }
+        }
+
+        /// <summary>
         /// Verifies that leading digital silence with gain smoothing enabled yields finite output everywhere and a
         /// non-silent tone region, i.e. zero-magnitude bins do not poison the per-bin smoothing state.
         /// </summary>

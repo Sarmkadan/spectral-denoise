@@ -278,7 +278,12 @@ public sealed class SpectralSubtractor : ISpectralProcessor, ISpectralSubtractor
         internal int _frameSize;
         internal int _hop;
         internal double[] _window;
+        // Pending input samples that do not yet fill a hop (length Hop).
         internal double[] _overlapBuffer;
+        // Most recent FrameSize input samples, oldest first; zero-initialised so the first frame is zero-padded.
+        internal double[] _inputHistory;
+        // Overlap-add accumulator (length FrameSize); its first Hop entries are final once a frame has been added.
+        internal double[] _outputAccumulator;
         internal Complex[] _fftBuffer;
         internal int _overlapSamples;
 
@@ -293,7 +298,9 @@ public sealed class SpectralSubtractor : ISpectralProcessor, ISpectralSubtractor
             _frameSize = frameSize;
             _hop = hop;
             _window = window;
-            _overlapBuffer = new double[_hop];
+            _overlapBuffer = new double[hop];
+            _inputHistory = new double[frameSize];
+            _outputAccumulator = new double[frameSize];
             _fftBuffer = new Complex[frameSize];
             _overlapSamples = 0;
         }
@@ -314,6 +321,8 @@ public sealed class SpectralSubtractor : ISpectralProcessor, ISpectralSubtractor
         public void Reset()
         {
             Array.Clear(_overlapBuffer, 0, _overlapBuffer.Length);
+            Array.Clear(_inputHistory, 0, _inputHistory.Length);
+            Array.Clear(_outputAccumulator, 0, _outputAccumulator.Length);
             _overlapSamples = 0;
         }
 
@@ -481,6 +490,34 @@ public sealed class SpectralSubtractor : ISpectralProcessor, ISpectralSubtractor
         return Math.Max(0.0, mag - overSubtraction * noise) / mag;
     }
 
+    /// <summary>
+    /// Magnitude a bin keeps after gain, spectral floor and (when enabled) one-pole gain smoothing.
+    /// Updates <c>_prevGain[bin]</c> only when smoothing is enabled. Result is never negative.
+    /// </summary>
+    private double ComputeBinMagnitude(int bin, double mag, double noise, double attackCoeff, double releaseCoeff)
+    {
+        double currentGain = ComputeBinGain(Mode, mag, noise, OverSubtractionFactor);
+        double cleaned = Mode == DenoiseMode.Wiener
+            ? mag * currentGain
+            : mag - OverSubtractionFactor * noise;
+
+        // Apply spectral floor
+        double floor = SpectralFloor * mag;
+        if (cleaned < floor) cleaned = floor;
+
+        // Apply one-pole smoothing to gain, choosing the coefficient by direction of change
+        if (AttackMs > 0 || ReleaseMs > 0)
+        {
+            double prev = _prevGain[bin];
+            double coeff = (currentGain > prev) ? attackCoeff : releaseCoeff;
+            double smoothedGain = prev + coeff * (currentGain - prev);
+            _prevGain[bin] = smoothedGain;
+            cleaned *= smoothedGain;
+        }
+
+        return cleaned;
+    }
+
     private float[] ProcessCore(
         ReadOnlySpan<float> signal,
         double[] noiseProfile,
@@ -518,37 +555,12 @@ public sealed class SpectralSubtractor : ISpectralProcessor, ISpectralSubtractor
             for (int b = 0; b < bins; b++)
             {
                 double mag = spec[b].Magnitude;
-                double phase = spec[b].Phase;
 
-                double currentGain = ComputeBinGain(Mode, mag, noiseProfile[b], OverSubtractionFactor);
-                double cleaned = Mode == DenoiseMode.Wiener
-                    ? mag * currentGain
-                    : mag - OverSubtractionFactor * noiseProfile[b];
+                double cleaned = ComputeBinMagnitude(b, mag, noiseProfile[b], attackCoeff, releaseCoeff);
 
-                // Apply spectral floor
-                double floor = SpectralFloor * mag;
-                if (cleaned < floor) cleaned = floor;
-
-                // Apply one-pole smoothing to gain
-                if (AttackMs > 0 || ReleaseMs > 0)
-                {
-                    // Apply smoothing based on whether gain is increasing or decreasing
-                    double targetGain = currentGain;
-                    double prev = _prevGain[b];
-                    double coeff = (targetGain > prev) ? attackCoeff : releaseCoeff;
-                    double smoothedGain = prev + coeff * (targetGain - prev);
-                    _prevGain[b] = smoothedGain;
-
-                    // Apply smoothed gain to magnitude
-                    double gain = (mag > 0) ? (cleaned * smoothedGain / mag) : 0.0;
-                    spec[b] = spec[b] * gain;
-                }
-                else
-                {
-                    // Apply gain directly to preserve complex value precision
-                    double gain = (mag > 0) ? (cleaned / mag) : 0.0;
-                    spec[b] = spec[b] * gain;
-                }
+                // Apply gain directly to preserve complex value precision
+                double gain = (mag > 0) ? (cleaned / mag) : 0.0;
+                spec[b] = spec[b] * gain;
 
                 if (b > 0 && b < bins - 1)
                     spec[_frameSize - b] = Complex.Conjugate(spec[b]);
@@ -616,6 +628,13 @@ public sealed class SpectralSubtractor : ISpectralProcessor, ISpectralSubtractor
     /// <see cref="OperationCanceledException"/> is thrown. Frames completed before the
     /// cancellation remain written to <paramref name="output"/> and to <paramref name="state"/>.
     /// </summary>
+    /// <remarks>
+    /// The stream is delayed by FrameSize - Hop samples: output sample k (counted from the state's creation or last
+    /// <see cref="StreamingState.Reset"/>) reconstructs input sample k - (FrameSize - Hop). The first FrameSize - Hop
+    /// outputs therefore correspond to the zero-padded leading edge. Each call writes
+    /// (state.OverlapSamples + input.Length) / Hop * Hop samples; the tail is held back until later input completes the
+    /// hop, and no flush is performed.
+    /// </remarks>
     /// <param name="input">Input audio samples (can be shorter than frameSize)</param>
     /// <param name="state">Streaming state from previous calls</param>
     /// <param name="output">Output buffer to write processed samples to</param>
@@ -626,6 +645,7 @@ public sealed class SpectralSubtractor : ISpectralProcessor, ISpectralSubtractor
     /// <returns>The number of samples written to the output buffer</returns>
     /// <exception cref="ArgumentNullException">Thrown when state or noiseProfile is null</exception>
     /// <exception cref="ArgumentException">Thrown when noise profile length doesn't match frame size</exception>
+    /// <exception cref="ArgumentException">Thrown when <paramref name="state"/> was created for a different frame size or hop, or when <paramref name="output"/> cannot hold the samples produced. The state is not modified in either case.</exception>
     /// <exception cref="OperationCanceledException">Thrown when <paramref name="cancellationToken"/> is canceled.</exception>
     public int ProcessBlock(
         ReadOnlySpan<float> input,
@@ -644,132 +664,36 @@ public sealed class SpectralSubtractor : ISpectralProcessor, ISpectralSubtractor
         int bins = _frameSize / 2 + 1;
         if (noiseProfile.Length != bins)
             throw new ArgumentException("Noise profile bin count does not match frame size.");
+        if (state.FrameSize != _frameSize || state.Hop != _hop)
+            throw new ArgumentException("Streaming state was created for a different frame size or hop size.", nameof(state));
+
+        // Every complete hop produces exactly Hop output samples. Check capacity before touching the state.
+        int hopsReady = (state._overlapSamples + input.Length) / _hop;
+        if (output.Length - outputOffset < hopsReady * _hop)
+            throw new ArgumentException("Output buffer is too small for the samples produced by this block.", nameof(output));
+
+        // Pre-compute smoothing coefficients once per block processing; smoothing is applied once per frame
+        double attackCoeff = CalculateSmoothingCoefficient(AttackMs, SpectralSubtractorConstants.DefaultSampleRate, isAttack: true, hop: _hop);
+        double releaseCoeff = CalculateSmoothingCoefficient(ReleaseMs, SpectralSubtractorConstants.DefaultSampleRate, isAttack: false, hop: _hop);
 
         int outputSamplesWritten = 0;
         int inputIndex = 0;
-
-        // Pre‑compute smoothing coefficients once per block processing
-        double attackCoeff = CalculateSmoothingCoefficient(AttackMs, SpectralSubtractorConstants.DefaultSampleRate, isAttack: true);
-        double releaseCoeff = CalculateSmoothingCoefficient(ReleaseMs, SpectralSubtractorConstants.DefaultSampleRate, isAttack: false);
-
-        // Process input samples in chunks
-        while (inputIndex < input.Length)
+        while (true)
         {
-            // Fill the overlap buffer with new input samples
-            int samplesToCopy = Math.Min(state.Hop - state._overlapSamples, input.Length - inputIndex);
-            if (samplesToCopy > 0)
-            {
-                input.Slice(inputIndex, samplesToCopy).CopyTo(output.Slice(outputOffset + state._overlapSamples));
-                inputIndex += samplesToCopy;
-                state._overlapSamples += samplesToCopy;
-            }
+            // Fill the pending hop buffer with as much input as fits
+            int samplesToCopy = Math.Min(_hop - state._overlapSamples, input.Length - inputIndex);
+            for (int i = 0; i < samplesToCopy; i++)
+                state._overlapBuffer[state._overlapSamples + i] = input[inputIndex + i];
+            state._overlapSamples += samplesToCopy;
+            inputIndex += samplesToCopy;
 
-            // When we have a full frame, process it
-            if (state._overlapSamples >= state.Hop)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
+            if (state._overlapSamples < _hop)
+                break; // Not enough samples for a hop yet; wait for more input
 
-                // Copy overlap buffer to FFT buffer with windowing
-                for (int i = 0; i < state.FrameSize; i++)
-                {
-                    int overlapIndex = i % state.Hop;
-                    state.FftBuffer[i] = new Complex(output[outputOffset + overlapIndex] * state.Window[i], 0.0);
-                }
-
-                // Perform FFT
-                Fft.Forward(state.FftBuffer);
-
-                // Apply denoising
-                for (int b = 0; b < bins; b++)
-                {
-                    double mag = state.FftBuffer[b].Magnitude;
-                    double phase = state.FftBuffer[b].Phase;
-
-                    double cleaned;
-                    double currentGain = 1.0;
-
-                    if (Mode == DenoiseMode.Wiener)
-                    {
-                        // Wiener filter
-                        double signalPower = mag * mag;
-                        double noisePower = noiseProfile[b] * noiseProfile[b];
-                        double snr = signalPower > SpectralSubtractorConstants.PowerEpsilon ? signalPower / noisePower : 0.0;
-                        currentGain = snr / (snr + 1.0);
-                        cleaned = mag * currentGain;
-                    }
-                    else
-                    {
-                        // Classic spectral subtraction
-                        double rawGain = Math.Max(0, mag - OverSubtractionFactor * noiseProfile[b]) / mag;
-                        currentGain = Math.Max(0, rawGain);
-                        cleaned = mag - OverSubtractionFactor * noiseProfile[b];
-                    }
-
-                    // Apply spectral floor
-                    double floor = SpectralFloor * mag;
-                    if (cleaned < floor) cleaned = floor;
-
-                    // Apply gain smoothing if enabled
-                    if (AttackMs > 0 || ReleaseMs > 0)
-                    {
-                        double targetGain = currentGain;
-                        double prev = _prevGain[b];
-                        double coeff = (targetGain > prev) ? attackCoeff : releaseCoeff;
-                        double smoothedGain = prev + coeff * (targetGain - prev);
-                        _prevGain[b] = smoothedGain;
-                        cleaned *= smoothedGain;
-                    }
-
-                    state.FftBuffer[b] = Complex.FromPolarCoordinates(cleaned, phase);
-                    if (b > 0 && b < bins - 1)
-                        state.FftBuffer[state.FrameSize - b] = Complex.Conjugate(state.FftBuffer[b]);
-                }
-
-                // Inverse FFT
-                Fft.Inverse(state.FftBuffer);
-
-                // Accumulate output (overlap‑add)
-                for (int i = 0; i < state.FrameSize; i++)
-                {
-                    int outputIndex = outputOffset + (state._overlapSamples - state.Hop) + i;
-                    if (outputIndex < output.Length)
-                    {
-                        output[outputIndex] += (float)(state.FftBuffer[i].Real * state.Window[i]);
-                    }
-                }
-
-                // Update overlap buffer for next frame
-                int samplesToKeep = state.FrameSize - state.Hop;
-                if (samplesToKeep > 0)
-                {
-                    // Shift remaining samples to beginning of overlap buffer
-                    for (int i = 0; i < samplesToKeep; i++)
-                    {
-                        state._overlapBuffer[i] = output[outputOffset + state.Hop + i];
-                    }
-                    state._overlapSamples = samplesToKeep;
-                }
-                else
-                {
-                    state._overlapSamples = 0;
-                }
-
-                outputSamplesWritten += state.Hop;
-            }
-            else
-            {
-                // Not enough samples yet, wait for more input
-                break;
-            }
-        }
-
-        // Apply normalization to the portion of the output that was written in this call
-        if (SpectralSubtractorConstants.NormalizationEpsilon > 0 && outputSamplesWritten > 0)
-        {
-            for (int i = outputOffset; i < outputOffset + outputSamplesWritten; i++)
-            {
-                output[i] = (float)(output[i] / SpectralSubtractorConstants.NormalizationEpsilon);
-            }
+            cancellationToken.ThrowIfCancellationRequested();
+            ProcessHop(state, output.Slice(outputOffset + outputSamplesWritten, _hop), noiseProfile, attackCoeff, releaseCoeff);
+            state._overlapSamples = 0;
+            outputSamplesWritten += _hop;
         }
 
         if (progress != null && input.Length > 0)
@@ -778,6 +702,56 @@ public sealed class SpectralSubtractor : ISpectralProcessor, ISpectralSubtractor
         }
 
         return outputSamplesWritten;
+    }
+
+    /// <summary>
+    /// Runs one STFT frame over the newest FrameSize input samples, overlap-adds it into the state's
+    /// accumulator and writes the Hop samples that are now complete to <paramref name="hopOutput"/>.
+    /// </summary>
+    private void ProcessHop(
+        StreamingState state,
+        Span<float> hopOutput,
+        double[] noiseProfile,
+        double attackCoeff,
+        double releaseCoeff)
+    {
+        int bins = _frameSize / 2 + 1;
+        int keep = _frameSize - _hop;
+
+        // Slide the input history forward by one hop and append the pending samples
+        Array.Copy(state._inputHistory, _hop, state._inputHistory, 0, keep);
+        Array.Copy(state._overlapBuffer, 0, state._inputHistory, keep, _hop);
+
+        var spec = state._fftBuffer;
+        for (int i = 0; i < _frameSize; i++)
+            spec[i] = new Complex(state._inputHistory[i] * _window[i], 0.0);
+        Fft.Forward(spec);
+
+        for (int b = 0; b < bins; b++)
+        {
+            double mag = spec[b].Magnitude;
+            double phase = spec[b].Phase;
+
+            double cleaned = ComputeBinMagnitude(b, mag, noiseProfile[b], attackCoeff, releaseCoeff);
+            spec[b] = Complex.FromPolarCoordinates(cleaned, phase);
+            if (b > 0 && b < bins - 1)
+                spec[_frameSize - b] = Complex.Conjugate(spec[b]);
+        }
+
+        Fft.Inverse(spec);
+
+        // Overlap-add the synthesis frame
+        var acc = state._outputAccumulator;
+        for (int i = 0; i < _frameSize; i++)
+            acc[i] += spec[i].Real * _window[i];
+
+        // The first Hop accumulator entries have now received every frame that covers them
+        for (int i = 0; i < _hop; i++)
+            hopOutput[i] = (float)(acc[i] / _normalizationConstant);
+
+        // Shift the accumulator left by one hop and clear the freed tail
+        Array.Copy(acc, _hop, acc, 0, keep);
+        Array.Clear(acc, keep, _hop);
     }
 
     private void AnalyzeInto(ReadOnlySpan<float> frame)
