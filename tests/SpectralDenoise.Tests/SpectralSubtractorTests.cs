@@ -424,5 +424,53 @@ namespace SpectralDenoise.Tests
             Assert.Throws<OperationCanceledException>(() =>
                 sub.ProcessBlock(input.AsSpan(), state, output.AsSpan(), 0, noiseProfile, null, cts.Token));
         }
+
+        /// <summary>
+        /// Verifies that leading digital silence with gain smoothing enabled yields finite output everywhere and a
+        /// non-silent tone region, i.e. zero-magnitude bins do not poison the per-bin smoothing state.
+        /// </summary>
+        [Fact]
+        public void Process_LeadingSilenceWithSmoothing_OutputIsFiniteAndToneIsKept()
+        {
+            int silenceLength = SampleRate / 2;
+            int toneLength = SampleRate * 2;
+            var signal = new float[silenceLength + toneLength];
+            Array.Copy(GenerateSine(toneLength), 0, signal, silenceLength, toneLength);
+
+            var sub = new SpectralSubtractor(FrameSize, Hop) { AttackMs = 10, ReleaseMs = 10 };
+            var noiseProfile = sub.EstimateNoiseProfile(signal.AsSpan(0, silenceLength));
+
+            float[] output = sub.Process(signal, noiseProfile);
+
+            Assert.All(output, v => Assert.True(float.IsFinite(v)));
+            double toneRms = Rms(output[(silenceLength + SampleRate)..]);
+            Assert.True(toneRms > 0.1, $"Tone region RMS was {toneRms}.");
+        }
+
+        /// <summary>
+        /// Verifies that Wiener mode with an all-zero noise profile returns finite samples equal to the input,
+        /// since every bin has nothing to remove and gets gain 1.
+        /// </summary>
+        [Fact]
+        public void Process_WienerZeroNoiseProfile_ReturnsInputUnchanged()
+        {
+            var sub = new SpectralSubtractor(FrameSize, Hop) { Mode = DenoiseMode.Wiener };
+            var signal = GenerateSine(FrameSize * 8);
+            var noise = GenerateWhiteNoise(signal.Length, seed: 7);
+            for (int i = 0; i < signal.Length; i++)
+                signal[i] += 0.1f * noise[i];
+            var noiseProfile = new double[FrameSize / 2 + 1];
+
+            float[] output = sub.Process(signal, noiseProfile);
+
+            Assert.Equal(signal.Length, output.Length);
+            double maxError = 0.0;
+            for (int i = 0; i < output.Length; i++)
+            {
+                Assert.True(float.IsFinite(output[i]), $"Sample {i} is not finite.");
+                maxError = Math.Max(maxError, Math.Abs(output[i] - signal[i]));
+            }
+            Assert.True(maxError < 1e-4, $"Max deviation from input was {maxError}.");
+        }
     }
 }

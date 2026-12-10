@@ -37,6 +37,7 @@ internal static class SpectralSubtractorConstants
     public const double MaxSpectralFloor = 1.0;           // Inclusive upper bound for SpectralFloor
     public const double NormalizationEpsilon = 1e-6;      // Small value to avoid division by zero when normalising output
     public const double PowerEpsilon = 1e-20;             // Threshold to avoid divide‑by‑zero in SNR calculations
+    public const double MagnitudeEpsilon = 1e-10;         // Magnitude at or below which a bin is treated as silence (sqrt of PowerEpsilon)
     public const int MinFrameSize = 128;                  // Minimum allowed frame size (must be power of two)
     public const int MaxFrameSize = 8_192;                // Maximum allowed frame size (must be power of two)
     public const int DefaultFftSize = 1024;               // Default FFT / analysis frame size in samples

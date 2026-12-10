@@ -451,6 +451,31 @@ public sealed class SpectralSubtractor : ISpectralProcessor, ISpectralSubtractor
         }
     }
 
+    /// <summary>
+    /// Target gain in [0, 1] for one frequency bin. Never returns NaN or infinity.
+    /// Bins with magnitude at or below <see cref="SpectralSubtractorConstants.MagnitudeEpsilon"/> get gain 0.
+    /// In Wiener mode, bins whose noise power is at or below <see cref="SpectralSubtractorConstants.PowerEpsilon"/> get gain 1.
+    /// </summary>
+    private static double ComputeBinGain(DenoiseMode mode, double mag, double noise, double overSubtraction)
+    {
+        if (mag <= SpectralSubtractorConstants.MagnitudeEpsilon)
+            return 0.0;
+
+        if (mode == DenoiseMode.Wiener)
+        {
+            // Wiener filter: gain = SNR / (SNR + 1), where SNR = signal_power / noise_power
+            double noisePower = noise * noise;
+            if (noisePower <= SpectralSubtractorConstants.PowerEpsilon)
+                return 1.0;
+
+            double snr = (mag * mag) / noisePower;
+            return snr / (snr + 1.0);
+        }
+
+        // Classic spectral subtraction: keep what remains after removing the scaled noise estimate
+        return Math.Max(0.0, mag - overSubtraction * noise) / mag;
+    }
+
     private float[] ProcessCore(
         ReadOnlySpan<float> signal,
         double[] noiseProfile,
@@ -490,29 +515,10 @@ public sealed class SpectralSubtractor : ISpectralProcessor, ISpectralSubtractor
                 double mag = spec[b].Magnitude;
                 double phase = spec[b].Phase;
 
-                double cleaned;
-                double currentGain = 1.0;
-
-                if (Mode == DenoiseMode.Wiener)
-                {
-                    // Wiener filter: gain = SNR / (SNR + 1)
-                    // where SNR = signal_power / noise_power
-                    double signalPower = mag * mag;
-                    double noisePower = noiseProfile[b] * noiseProfile[b];
-
-                    // Avoid division by zero and negative SNR
-                    double snr = signalPower > SpectralSubtractorConstants.PowerEpsilon ? signalPower / noisePower : 0.0;
-                    currentGain = snr / (snr + 1.0);
-
-                    cleaned = mag * currentGain;
-                }
-                else
-                {
-                    // Classic spectral subtraction
-                    double rawGain = Math.Max(0, mag - OverSubtractionFactor * noiseProfile[b]) / mag;
-                    currentGain = Math.Max(0, rawGain);
-                    cleaned = mag - OverSubtractionFactor * noiseProfile[b];
-                }
+                double currentGain = ComputeBinGain(Mode, mag, noiseProfile[b], OverSubtractionFactor);
+                double cleaned = Mode == DenoiseMode.Wiener
+                    ? mag * currentGain
+                    : mag - OverSubtractionFactor * noiseProfile[b];
 
                 // Apply spectral floor
                 double floor = SpectralFloor * mag;
