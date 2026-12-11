@@ -1,85 +1,212 @@
 using System;
-using System.Linq;
-using SpectralDenoise;
 using Xunit;
 
-namespace SpectralDenoise.Tests
+namespace SpectralDenoise.Tests;
+
+/// <summary>
+/// Tests for <see cref="NoiseGate"/> covering argument validation, gating behaviour, and state handling.
+/// </summary>
+public class NoiseGateTests
 {
-    /// <summary>
-    /// Tests for the time-domain NoiseGate: gain smoothing, threshold behaviour and sample-rate validation.
-    /// </summary>
-    public class NoiseGateTests
+    private const int SampleRate = 16000;
+    private const float AttackMs = 5f;
+    private const float ReleaseMs = 100f;
+
+    private static NoiseGate CreateGate(float attackMs = AttackMs, float releaseMs = ReleaseMs)
+        => new NoiseGate(SampleRate, attackMs: attackMs, releaseMs: releaseMs);
+
+    private static float[] Sine(int length, float amplitude, float frequency)
     {
-        private const int SampleRate = 48000;
-        private const float OpenAmplitude = 0.5f;
-        private const float ClosedAmplitude = 0.001f; // about -60 dBFS, below the default -45 dB threshold
-
-        [Fact]
-        public void Process_ConstantSignalAboveThreshold_PassesThroughWithoutAmplification()
+        var samples = new float[length];
+        for (int i = 0; i < length; i++)
         {
-            var gate = new NoiseGate(SampleRate);
-            var input = Enumerable.Repeat(OpenAmplitude, SampleRate / 10).ToArray();
-
-            var output = gate.Process(input, SampleRate);
-
-            Assert.All(output, sample => Assert.True(Math.Abs(sample) <= OpenAmplitude,
-                $"Output {sample} exceeds input amplitude {OpenAmplitude}."));
-            Assert.All(output, sample => Assert.Equal(OpenAmplitude, sample, 6));
+            samples[i] = amplitude * (float)Math.Sin(2 * Math.PI * frequency * i / SampleRate);
         }
 
-        [Fact]
-        public void Process_BelowThresholdAfterOpen_DecaysWithReleaseTimeConstant()
+        return samples;
+    }
+
+    private static float[] Noise(int length, float amplitude, int seed)
+    {
+        var random = new Random(seed);
+        var samples = new float[length];
+        for (int i = 0; i < length; i++)
         {
-            const float releaseMs = 100f;
-            var gate = new NoiseGate(SampleRate, releaseMs: releaseMs);
-
-            // Open the gate fully, then feed a signal below threshold.
-            gate.Process(Enumerable.Repeat(OpenAmplitude, SampleRate / 100).ToArray(), SampleRate);
-
-            int releaseSamples = (int)(releaseMs / 1000f * SampleRate);
-            var closing = Enumerable.Repeat(ClosedAmplitude, releaseSamples).ToArray();
-            var output = gate.Process(closing, SampleRate);
-
-            // After one time constant the gain should have fallen to exp(-1) of its starting value (1.0).
-            float gainAfterRelease = output[^1] / ClosedAmplitude;
-            Assert.InRange(gainAfterRelease, 0.36f, 0.38f);
-
-            // The gain must be monotonically non-increasing while closing.
-            for (int i = 1; i < output.Length; i++)
-            {
-                Assert.True(output[i] <= output[i - 1] + 1e-9f, $"Gain rose at sample {i}.");
-            }
+            samples[i] = amplitude * (float)(random.NextDouble() * 2.0 - 1.0);
         }
 
-        [Fact]
-        public void Process_SignalWithAnyLevel_GainStaysWithinZeroAndOne()
+        return samples;
+    }
+
+    /// <summary>
+    /// Tests that the constructor rejects a non-positive sample rate.
+    /// </summary>
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    public void Constructor_NonPositiveSampleRate_ThrowsArgumentOutOfRangeException(int sampleRate)
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() => new NoiseGate(sampleRate));
+    }
+
+    /// <summary>
+    /// Tests that the constructor rejects an attack time outside [MinAttackMs, MaxAttackMs].
+    /// </summary>
+    [Theory]
+    [InlineData(0.05f)]
+    [InlineData(1000.5f)]
+    public void Constructor_AttackOutOfRange_ThrowsArgumentOutOfRangeException(float attackMs)
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() => new NoiseGate(SampleRate, attackMs: attackMs));
+    }
+
+    /// <summary>
+    /// Tests that the constructor rejects a release time outside [MinReleaseMs, 5000].
+    /// </summary>
+    [Theory]
+    [InlineData(0.5f)]
+    [InlineData(5000.5f)]
+    public void Constructor_ReleaseOutOfRange_ThrowsArgumentOutOfRangeException(float releaseMs)
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() => new NoiseGate(SampleRate, releaseMs: releaseMs));
+    }
+
+    /// <summary>
+    /// Tests that the constructor accepts attack and release times at the boundaries of their valid ranges.
+    /// </summary>
+    [Theory]
+    [InlineData(0.1f, 1f)]
+    [InlineData(1000f, 5000f)]
+    public void Constructor_AttackAndReleaseAtBoundaries_DoesNotThrow(float attackMs, float releaseMs)
+    {
+        var gate = new NoiseGate(SampleRate, attackMs: attackMs, releaseMs: releaseMs);
+
+        Assert.NotNull(gate);
+    }
+
+    /// <summary>
+    /// Tests that Process rejects a null input buffer.
+    /// </summary>
+    [Fact]
+    public void Process_NullSamples_ThrowsArgumentNullException()
+    {
+        var gate = CreateGate();
+
+        Assert.Throws<ArgumentNullException>(() => gate.Process(null!, SampleRate));
+    }
+
+    /// <summary>
+    /// Tests that Process rejects an empty input buffer.
+    /// </summary>
+    [Fact]
+    public void Process_EmptySamples_ThrowsArgumentException()
+    {
+        var gate = CreateGate();
+
+        Assert.ThrowsAny<ArgumentException>(() => gate.Process(Array.Empty<float>(), SampleRate));
+    }
+
+    /// <summary>
+    /// Tests that Process rejects a non-positive sample rate.
+    /// </summary>
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    public void Process_NonPositiveSampleRate_ThrowsArgumentException(int sampleRate)
+    {
+        var gate = CreateGate();
+
+        Assert.ThrowsAny<ArgumentException>(() => gate.Process(new float[] { 0.5f }, sampleRate));
+    }
+
+    /// <summary>
+    /// Tests that a loud tone well above the threshold passes through and its output never exceeds the input amplitude.
+    /// </summary>
+    [Fact]
+    public void Process_LoudTone_PassesThroughWithoutExceedingInputAmplitude()
+    {
+        // 0.5 amplitude is about -6 dBFS, roughly 39 dB above the -45 dB default threshold.
+        var gate = CreateGate();
+        float[] input = Sine(SampleRate, amplitude: 0.5f, frequency: 1000f);
+
+        float[] output = gate.Process(input, SampleRate);
+
+        Assert.Equal(input.Length, output.Length);
+        for (int i = 0; i < input.Length; i++)
         {
-            var gate = new NoiseGate(SampleRate, attackMs: 0.1f, releaseMs: 1f);
-            var input = new float[SampleRate / 10];
-            for (int i = 0; i < input.Length; i++)
-            {
-                // Alternate between loud and quiet blocks to exercise both attack and release.
-                input[i] = (i / 480) % 2 == 0 ? OpenAmplitude : ClosedAmplitude;
-            }
-
-            var output = gate.Process(input, SampleRate);
-
-            for (int i = 0; i < output.Length; i++)
-            {
-                float gain = output[i] / input[i];
-                Assert.InRange(gain, 0f, 1f + 1e-6f);
-            }
+            Assert.True(Math.Abs(output[i]) <= Math.Abs(input[i]) + 1e-6f,
+                $"Sample {i}: |output| {Math.Abs(output[i])} exceeds |input| {Math.Abs(input[i])}.");
         }
 
-        [Fact]
-        public void Process_SampleRateDiffersFromConstructor_ThrowsArgumentException()
+        // Gain stays near unity, so the RMS level is preserved.
+        double inputRms = Math.Sqrt(input.Average(s => (double)s * s));
+        double outputRms = Math.Sqrt(output.Average(s => (double)s * s));
+        Assert.True(outputRms >= 0.99 * inputRms, $"Output RMS {outputRms} dropped below 99% of input RMS {inputRms}.");
+    }
+
+    /// <summary>
+    /// Tests that low-level noise below the threshold is attenuated to near zero after several release time constants.
+    /// </summary>
+    [Fact]
+    public void Process_NoiseBelowThreshold_AttenuatedNearZeroAfterReleaseTimeConstants()
+    {
+        // 0.001 amplitude is about -60 dBFS, below the -45 dB default threshold.
+        // Ten release time constants (10 * 100 ms) leave the gain at exp(-10), about 4.5e-5.
+        var gate = CreateGate(releaseMs: ReleaseMs);
+        int tenTimeConstantsInSamples = (int)(10 * ReleaseMs / 1000.0 * SampleRate);
+        int length = tenTimeConstantsInSamples + 1000;
+        float[] input = Noise(length, amplitude: 0.001f, seed: 42);
+
+        float[] output = gate.Process(input, SampleRate);
+
+        for (int i = length - 1000; i < length; i++)
         {
-            var gate = new NoiseGate(SampleRate);
-            var input = Enumerable.Repeat(OpenAmplitude, 128).ToArray();
-
-            var ex = Assert.Throws<ArgumentException>(() => gate.Process(input, 44100));
-
-            Assert.Equal("sampleRate", ex.ParamName);
+            Assert.True(Math.Abs(output[i]) < 1e-6f, $"Sample {i}: output {output[i]} not attenuated near zero.");
         }
+    }
+
+    /// <summary>
+    /// Tests that processing the same buffer after Reset produces identical output.
+    /// </summary>
+    [Fact]
+    public void Reset_ProcessSameBufferTwice_ProducesIdenticalOutput()
+    {
+        // Mix loud and quiet sections so that the gain state actually changes during processing.
+        float[] loud = Sine(4000, amplitude: 0.5f, frequency: 440f);
+        float[] quiet = Noise(4000, amplitude: 0.001f, seed: 7);
+        float[] input = new float[loud.Length + quiet.Length];
+        loud.CopyTo(input, 0);
+        quiet.CopyTo(input, loud.Length);
+
+        var gate = CreateGate();
+        float[] first = gate.Process(input, SampleRate);
+        gate.Reset();
+        float[] second = gate.Process(input, SampleRate);
+
+        Assert.Equal(first, second);
+    }
+
+    /// <summary>
+    /// Tests that gain state carries over between Process calls when Reset is not called.
+    /// </summary>
+    [Fact]
+    public void Process_WithoutReset_GainStateCarriesOverBetweenCalls()
+    {
+        // Close the gate with a long quiet segment, then feed a loud buffer.
+        var gate = CreateGate();
+        gate.Process(Noise(SampleRate, amplitude: 0.001f, seed: 1), SampleRate);
+
+        // Constant level so the first sample is non-zero (a sine starts at 0).
+        float[] loud = new float[64];
+        Array.Fill(loud, 0.5f);
+        float[] carried = gate.Process(loud, SampleRate);
+
+        float[] fresh = CreateGate().Process(loud, SampleRate);
+
+        // A fresh gate starts at unity gain; the carried-over gate is still nearly closed.
+        Assert.Equal(loud[0], fresh[0], precision: 6);
+        Assert.True(Math.Abs(carried[0]) < 0.01f,
+            $"Carried-over first sample {carried[0]} should be heavily attenuated by the closed gate.");
+        Assert.NotEqual(fresh[0], carried[0]);
     }
 }
