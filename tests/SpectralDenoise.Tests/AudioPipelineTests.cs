@@ -166,6 +166,88 @@ public class AudioPipelineTests
     }
 
     [Fact]
+    public void OnProcessorCompleted_FiresOnceForEachStageInOrder()
+    {
+        var calls = new List<(string Name, int Index)>();
+        var pipeline = new AudioPipeline(new TaggingProcessor(1), new TaggingProcessor(2), new TaggingProcessor(3))
+        {
+            OnProcessorCompleted = (name, index, _) => calls.Add((name, index)),
+        };
+
+        pipeline.Process([0], SampleRate);
+
+        Assert.Equal(new[] { 0, 1, 2 }, calls.Select(c => c.Index));
+        Assert.All(calls, c => Assert.Equal(nameof(TaggingProcessor), c.Name));
+    }
+
+    [Fact]
+    public void Reset_CallsResetOnEveryProcessor()
+    {
+        var first = new RecordingProcessor();
+        var second = new RecordingProcessor();
+        var pipeline = new AudioPipeline(first, second);
+
+        pipeline.Reset();
+
+        Assert.Equal(1, first.ResetCount);
+        Assert.Equal(1, second.ResetCount);
+    }
+
+    [Fact]
+    public void ProcessFile_ReaderThrowsDenoiseException_RethrownUnchangedWithoutWriting()
+    {
+        var original = new AudioFormatException("read", "bad header");
+        var writer = new FakeWriter();
+        var pipeline = new AudioPipeline(new TaggingProcessor(1));
+
+        var ex = Assert.Throws<AudioFormatException>(() =>
+            pipeline.ProcessFile("in.wav", "out.wav", new FakeReader(original), writer));
+
+        Assert.Same(original, ex);
+        Assert.Equal(0, writer.CallCount);
+    }
+
+    [Fact]
+    public void ProcessFile_ReaderFails_ProcessorAndWriterNotCalled()
+    {
+        var processor = new RecordingProcessor();
+        var writer = new FakeWriter();
+        var pipeline = new AudioPipeline(processor);
+
+        Assert.Throws<ProcessingException>(() =>
+            pipeline.ProcessFile("in.wav", "out.wav", new FakeReader(new FileNotFoundException("missing", "in.wav")), writer));
+
+        Assert.Equal(0, processor.ProcessCount);
+        Assert.Equal(0, writer.CallCount);
+    }
+
+    [Fact]
+    public void ProcessFile_EmptyInput_ProcessorAndWriterNotCalled()
+    {
+        var processor = new RecordingProcessor();
+        var writer = new FakeWriter();
+        var pipeline = new AudioPipeline(processor);
+
+        Assert.Throws<AudioFormatException>(() =>
+            pipeline.ProcessFile("in.wav", "out.wav", new FakeReader(([], SampleRate)), writer));
+
+        Assert.Equal(0, processor.ProcessCount);
+        Assert.Equal(0, writer.CallCount);
+    }
+
+    [Fact]
+    public void ProcessFile_WriterThrowsDenoiseException_RethrownUnchanged()
+    {
+        var original = new AudioFormatException("write", "unsupported output");
+        var pipeline = new AudioPipeline(new TaggingProcessor(1));
+
+        var ex = Assert.Throws<AudioFormatException>(() =>
+            pipeline.ProcessFile("in.wav", "out.wav", new FakeReader(([1], SampleRate)), new FakeWriter(original)));
+
+        Assert.Same(original, ex);
+    }
+
+    [Fact]
     public void ProcessFile_ReadsProcessesAndWritesMono()
     {
         var reader = new FakeReader(([1, 2], SampleRate));
@@ -337,9 +419,11 @@ public class AudioPipelineTests
         public string? LastPath { get; private set; }
         public float[]? LastSamples { get; private set; }
         public int LastSampleRate { get; private set; }
+        public int CallCount { get; private set; }
 
         public void WriteMono(string path, float[] samples, int sampleRate)
         {
+            CallCount++;
             if (exception != null)
                 throw exception;
             LastPath = path;
@@ -349,6 +433,20 @@ public class AudioPipelineTests
 
         public void WriteStereo(string path, float[] left, float[] right, int sampleRate)
             => throw new NotSupportedException();
+    }
+
+    private sealed class RecordingProcessor : IAudioProcessor
+    {
+        public int ProcessCount { get; private set; }
+        public int ResetCount { get; private set; }
+
+        public float[] Process(float[] samples, int sampleRate)
+        {
+            ProcessCount++;
+            return samples;
+        }
+
+        public void Reset() => ResetCount++;
     }
 
     private sealed class TaggingProcessor(float tag) : IAudioProcessor
